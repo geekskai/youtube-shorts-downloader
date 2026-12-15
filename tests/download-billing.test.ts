@@ -2,7 +2,7 @@ import { describe, test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { startDownload, checkTask, getFile, readQuota, restore } from "../lib/media/tasks"
-import { readAccount, saveParse, rateLimit, readParse } from "../lib/media/store"
+import { cleanExpiredMedia, readAccount, saveParse, rateLimit, readParse } from "../lib/media/store"
 import {
   recordOutcome,
   readReceipt,
@@ -99,6 +99,9 @@ describe(
         posts: 0,
         history: 0,
         probes: 0,
+        beforeProbe: undefined as undefined | (() => Promise<void>),
+        throttled: false,
+        historyFailures: 0,
         lostPost: false,
         decline: false,
         errorCode: 0,
@@ -143,6 +146,19 @@ describe(
             }
           }
           const text = String(request.text ?? request).toLowerCase()
+          if (
+            state.historyFailures &&
+            text.startsWith('update "provider_operations"') &&
+            text.includes('"history_cost"')
+          ) {
+            state.historyFailures--
+            // Pool queries release the connection through a callback. A
+            // transaction instead awaits the driver's rejected promise.
+            const failure = new Error("injected history write failure")
+            const callback = args.at(-1)
+            if (typeof callback === "function") return callback(failure)
+            throw failure
+          }
           if (text.startsWith('insert into "download_tasks"')) {
             if (state.rollbackDispatch) throw new Error("injected transaction rollback")
             if (state.loseDispatch) lostCommit.add(this)
@@ -183,6 +199,9 @@ describe(
         const ok = (data: unknown) => Response.json({ code: 200, data })
         if (url.endsWith("/probe")) {
           state.probes++
+          await state.beforeProbe?.()
+          if (state.throttled)
+            return Response.json({ code: 42900 }, { status: 429, headers: { "Retry-After": "5" } })
           return ok({ ready: state.ready })
         }
         if (url.includes("/records?")) {
@@ -416,6 +435,162 @@ describe(
       assert.deepEqual(state.pages, [1, 2, 3, 4, 1])
       assert.equal(state.posts, 1)
     })
+
+    test("R43: a cron MIME rejection blocks a later ready probe", async (t) => {
+      const { state, start, check, file, advance } = await fixture(t)
+      state.header = ""
+      state.body = -1
+      state.historyMime = "audio/mp4"
+      state.historyFee = 1
+      await start()
+      await reconcileDownloads()
+      advance(3)
+      const result = await check()
+      assert.equal(result.task.error, "invalid_format")
+      assert.equal(result.quota.remaining, 3)
+      assert.equal(state.probes, 0)
+      await assert.rejects(file(), /expired/)
+      assert.equal(state.posts, 1)
+    })
+
+    test("R44: a probe already in flight cannot undo cron rejection", async (t) => {
+      const { state, start, check, file } = await fixture(t)
+      state.header = ""
+      state.body = -1
+      state.historyMime = "audio/mp4"
+      state.historyFee = 1
+      await start()
+      // Finish the background transaction after the probe lease but before its reply.
+      state.beforeProbe = async () => {
+        await reconcileDownloads()
+      }
+      const result = await check()
+      assert.equal(state.probes, 1)
+      assert.equal(result.task.status, "failed")
+      assert.equal(result.quota.used, 0)
+      assert.equal(result.quota.pending, 0)
+      await assert.rejects(file(), /expired/)
+      assert.equal(await charges(), 1)
+    })
+
+    test("R45: rejecting a paid format twice leaves spend intact and releases one hold", async (t) => {
+      const { state, owner, start, advance } = await fixture(t)
+      state.historyMime = "video/webm"
+      await start()
+      advance(60)
+      await Promise.all([reconcileDownloads(), reconcileDownloads()])
+      assert.equal((await readQuota(owner)).quota.remaining, 3)
+      const [budget] = await getDb().select().from(budgets)
+      assert.equal(budget.spent, 1)
+      assert.equal(budget.reserved, 0)
+      assert.equal(state.posts, 1)
+      assert.equal((await getDb().select().from(adjustments)).length, 0)
+    })
+
+    for (const [testId, faults, fee] of [
+      ["R46", 1, 0],
+      ["R47", 3, 2],
+      ["R47", 4, 2],
+    ] as const) {
+      test(
+        testId + ": persist a failed file's disputed fee despite " + faults + " write faults",
+        async (t) => {
+          const { state, start, advance, check } = await fixture(t)
+          state.ready = false
+          state.historyStatus = 2
+          state.historyFee = fee
+          await start()
+          state.historyFailures = faults
+          advance(31)
+          const result = await check()
+          assert.equal(result.task.status, "failed")
+          assert.equal(result.quota.remaining, 3)
+          assert.equal(state.historyFailures, 0)
+          const [row] = await getDb().select().from(operations)
+          assert.equal(row.review, true)
+          if (faults >= 3) {
+            if (faults === 3) {
+              assert.equal(row.historyCost, fee)
+              state.historyFee = 1
+            }
+            assert.ok(row.nextCheck !== null)
+            advance(1300)
+            await cleanExpiredMedia()
+            await reconcileDownloads()
+            assert.equal(state.history, 2)
+          }
+          const { rows } = await listCostReviews()
+          assert.equal(rows[0].history, fee)
+          assert.equal(rows[0].net, 1)
+          assert.equal(await charges(), 1)
+          assert.equal(state.posts, 1)
+        }
+      )
+    }
+
+    test("R48: a return to the verified price cannot erase an open conflict", async (t) => {
+      const { owner, input, state, start, advance, check } = await fixture(t)
+      state.header = ""
+      state.body = -1
+      state.ready = false
+      await start()
+      await resolveUnsettled(proof(owner, input.requestId))
+      state.historyFee = 2
+      advance(6)
+      await check()
+      state.historyFee = 1
+      advance(31)
+      await check()
+      const { rows } = await listCostReviews()
+      assert.equal(state.history, 2)
+      assert.equal(rows[0].history, 2)
+      assert.equal(rows[0].net, 1)
+      assert.equal(state.posts, 1)
+    })
+
+    test("R49: cron checks delivery after settlement with the browser closed", async (t) => {
+      const { owner, state, start, advance } = await fixture(t)
+      await start()
+      state.historyStatus = 2
+      advance(60)
+      await reconcileDownloads()
+      assert.equal((await readQuota(owner)).quota.remaining, 3)
+      assert.equal(state.history, 1)
+      assert.equal(await charges(), 1)
+      assert.equal(state.posts, 1)
+      assert.equal((await reconcileDownloads()).scanned, 0)
+    })
+
+    for (const rounds of [1, 2]) {
+      test(
+        (rounds === 1 ? "R50" : "R51") + ": preserve completed pages across throttled probes",
+        async (t) => {
+          const { state, start, advance, check } = await fixture(t)
+          state.header = ""
+          state.body = -1
+          state.historyStatus = 2
+          state.historyFee = 1
+          state.historyPage = rounds * 3 + 1
+          state.throttled = true
+          await start()
+          for (let i = 0; i < rounds; i++) {
+            advance(31)
+            assert.equal((await check()).task.error, "busy")
+          }
+          state.throttled = false
+          advance(31)
+          const result = await check()
+          assert.deepEqual(
+            state.pages,
+            Array.from({ length: state.historyPage }, (_, i) => i + 1)
+          )
+          assert.equal(result.task.status, "failed")
+          assert.equal(result.quota.remaining, 3)
+          assert.equal(state.posts, 1)
+          assert.equal(await charges(), 1)
+        }
+      )
+    }
 
     for (const code of [40072, 50001, 50002, 50003]) {
       test(

@@ -351,3 +351,20 @@ test("R37: overlapping first visits without Web Locks have one issuer and one co
   assert.ok(state.cookie)
   assert.equal(state.reads, 3)
 })
+
+test("R54: media logs identify the operation without request secrets or download IDs", async (t) => {
+  const logs: unknown[][] = []
+  t.mock.method(console, "warn", (...args: unknown[]) => logs.push(args))
+  t.mock.method(console, "error", (...args: unknown[]) => logs.push(args))
+  const request = new NextRequest(
+    "https://example.invalid/api/media/downloads/private-id/file?signature=secret",
+    {
+      headers: { authorization: "Bearer private-token", "sec-fetch-site": "cross-site" },
+    }
+  )
+  const response = await api(request, async () => assert.fail("cross-site request must stop"))
+  assert.equal(response.status, 403)
+  assert.deepEqual(logs, [
+    ["[media] request failed", { operation: "file", code: "restricted", status: 403 }],
+  ])
+})

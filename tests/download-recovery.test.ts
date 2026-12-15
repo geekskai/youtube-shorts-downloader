@@ -1,5 +1,8 @@
 import { test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
+import { NextIntlClientProvider } from "next-intl"
+import MediaDownloader from "../components/downloader/MediaDownloader"
+import messages from "../messages/en.json"
 import { JSDOM } from "jsdom"
 import { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
@@ -81,6 +84,17 @@ function browser(t: TestContext) {
   }
   // A new React tree reuses only the tab's sessionStorage, as on a reload.
   let generation = 0
+  async function mountDownloader() {
+    window.HTMLElement.prototype.scrollIntoView = () => {}
+    // next-intl requires children in the provider props even in a test without JSX.
+    const provider = {
+      locale: "en",
+      timeZone: "UTC" as const,
+      messages: { MediaDownloader: messages.MediaDownloader },
+      children: createElement(MediaDownloader, { entry: "home" }),
+    }
+    await act(async () => root.render(createElement(NextIntlClientProvider, provider)))
+  }
   async function mount() {
     await act(async () => root.render(createElement(Probe, { key: ++generation })))
   }
@@ -90,6 +104,7 @@ function browser(t: TestContext) {
     document,
     tick,
     mount,
+    mountDownloader,
     format,
     media,
     quota,
@@ -588,4 +603,79 @@ test("R42: first parse deadline includes bootstrap and ignores a late quota resp
   assert.deepEqual(paths, ["/api/media/quota"])
   await act(async () => page.model.parse(page.media.videoId))
   assert.equal(page.model.media?.videoId, page.media.videoId)
+})
+
+test("R52: a terminal check commits after a newer quota read and refreshes the released slot", async (t) => {
+  const { page, state, start } = session(t)
+  await start()
+  await page.mount()
+  const original = globalThis.fetch
+  let resume!: () => void
+  const blocked = new Promise<void>((resolve) => {
+    resume = resolve
+  })
+  Object.assign(page.quota, { used: 2, remaining: 0, pending: 1 })
+  let reads = 0
+  t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+    if (path.endsWith("/quota")) {
+      reads++
+      return snapshot(page.quota, page.quota.pending ? [state.task] : [])
+    }
+    if (path.endsWith(state.task.downloadId)) {
+      await blocked
+      Object.assign(page.quota, { pending: 0, remaining: 1 })
+      return Response.json({
+        task: { ...state.task, status: "failed", error: "retry" },
+        quota: page.quota,
+      })
+    }
+    return original(path, init)
+  })
+  let pending: Promise<unknown> | undefined
+  await act(async () => {
+    pending = page.model.job.checkAgain()
+  })
+  await act(async () => {
+    page.window.dispatchEvent(new page.window.Event("online"))
+  })
+  assert.equal(page.model.quota?.remaining, 0)
+  await act(async () => {
+    resume()
+    await pending
+  })
+  assert.equal(page.model.job.task?.status, "failed")
+  assert.equal(reads, 2)
+  assert.equal(page.model.quota?.remaining, 1)
+  assert.equal(page.model.quota?.pending, 0)
+  assert.equal(state.creates, 1)
+})
+
+test("R53: the rendered retry button continues parsing after the first quota deadline", async (t) => {
+  const page = browser(t)
+  const paths: string[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+    paths.push(path)
+    if (paths.length === 1)
+      await new Promise((_, reject) =>
+        init.signal?.addEventListener("abort", () => reject(new Error("timeout")))
+      )
+    if (path.endsWith("/quota")) return snapshot(page.quota)
+    assert.equal(path, "/api/media/parse")
+    assert.equal(JSON.parse(String(init.body)).url, page.media.videoId)
+    return Response.json(page.media)
+  })
+  await page.mountDownloader()
+  const paste = new page.window.Event("paste", { bubbles: true, cancelable: true })
+  Object.defineProperty(paste, "clipboardData", { value: { getData: () => page.media.videoId } })
+  await act(async () => {
+    page.document.querySelector("input")!.dispatchEvent(paste)
+  })
+  await page.tick(30000)
+  const retry = Array.from<HTMLButtonElement>(page.document.querySelectorAll("button")).find(
+    (btn) => btn.textContent === messages.MediaDownloader.retry
+  )
+  assert.ok(retry)
+  await act(async () => retry.click())
+  assert.deepEqual(paths, ["/api/media/quota", "/api/media/quota", "/api/media/parse"])
+  assert.ok(page.document.querySelector('[role="group"]'))
 })
