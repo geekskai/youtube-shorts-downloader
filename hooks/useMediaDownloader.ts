@@ -14,6 +14,29 @@ import {
 import type { TaskResponse, Quota, TaskView } from "@/lib/media/task"
 import { MediaError, type Failure } from "@/lib/media/errors"
 
+// The quota snapshot lists canonical IDs only. A tab can still hold an
+// alias if the response to its creation request was lost before the first GET.
+async function readSavedTask(id: string, incoming: string | null) {
+  let restored: TaskResponse
+  try {
+    restored = await request<TaskResponse>("downloads/" + encodeURIComponent(id) + "?restore=1")
+  } catch (error: unknown) {
+    if (!(error instanceof MediaError && error.code === "expired")) throw error
+    errorCode(error, "restore")
+    return
+  }
+  const { task, media, quota } = restored
+  if (
+    !media ||
+    task.status === "expired" ||
+    task.status === "failed" ||
+    task.expiresAt <= Date.now()
+  )
+    return
+  if (incoming && task.videoId !== canonicalUrl(incoming)?.videoId) return
+  return { task, media, quota }
+}
+
 export function useMediaDownloader(entry: Entry) {
   const initialType = entry === "mp3" || entry === "audio" ? "audio" : "video"
   const storageKey = "active-media-" + entry
@@ -25,12 +48,19 @@ export function useMediaDownloader(entry: Entry) {
   const [format, setFormat] = useState<Format>()
   const [parseStarted, setParseStarted] = useState(0)
   const [failure, setFailure] = useState<Failure>()
+  // A successful quota refresh after reconnect cannot resolve a lost task.
+  // Keep its retry action until the user retries or changes the input.
+  const [restoreFailure, setRestoreFailure] = useState<Failure>()
   const [lockedUntil, setLockedUntil] = useState(0)
   const [initialized, setInitialized] = useState(false)
+  const [activated, setActivated] = useState(false)
+  // A user task response supersedes older background reads, including errors.
+  const quotaVersion = useRef(0)
   const parsing = useRef<AbortController | null>(null)
   // A successful status response also restores the quota after a lost POST.
   // Do not leave the disconnected banner covering a task that is already active again.
   const updateTaskQuota = useCallback((value: Quota) => {
+    quotaVersion.current++
     setQuota(value)
     setFailure((previous) =>
       previous && ["offline", "timeout", "invalid_response"].includes(previous)
@@ -38,7 +68,15 @@ export function useMediaDownloader(entry: Entry) {
         : previous
     )
   }, [])
-  const job = useDownloadTask(storageKey, updateTaskQuota)
+  // Order reads when issued, not when they return. A late status/creation
+  // response may advance its own task but must not restore an older balance.
+  const beginQuotaRead = useCallback(() => {
+    const version = ++quotaVersion.current
+    return (value: Quota) => {
+      if (version === quotaVersion.current) updateTaskQuota(value)
+    }
+  }, [updateTaskQuota])
+  const job = useDownloadTask(storageKey, beginQuotaRead)
   const { show, clear } = job
 
   function selectType(value: MediaType, source = media) {
@@ -57,32 +95,63 @@ export function useMediaDownloader(entry: Entry) {
     setMedia(undefined)
     setFormat(undefined)
     setFailure(undefined)
+    setRestoreFailure(undefined)
     clear()
   }
 
-  const refresh = useCallback(async () => {
-    const snapshot = await loadQuota()
-    updateTaskQuota(snapshot.quota)
-    setKnown(snapshot.tasks)
-    return snapshot
-  }, [updateTaskQuota])
+  const refresh = useCallback(
+    async (signal?: AbortSignal) => {
+      const version = ++quotaVersion.current
+      try {
+        const snapshot = await loadQuota(signal)
+        if (version !== quotaVersion.current) return
+        updateTaskQuota(snapshot.quota)
+        setKnown(snapshot.tasks)
+      } catch (error: unknown) {
+        if (version !== quotaVersion.current || signal?.aborted) {
+          errorCode(error, "quota")
+          return
+        }
+        // A stale balance or a previous identity must not authorize a new task.
+        setQuota(undefined)
+        setKnown([])
+        throw error
+      }
+    },
+    [updateTaskQuota]
+  )
 
-  async function parse(value: string) {
+  async function parse(value: string, hasQuota = false) {
     if (Date.now() < lockedUntil) return
     reset(value)
     if (!canonicalUrl(value)) {
       setFailure("invalid_url")
       return
     }
+    setActivated(true)
     const controller = new AbortController()
     parsing.current = controller
     const started = Date.now()
     track("media_parse_start")
     setParseStarted(started)
+    // One deadline covers lock acquisition, identity confirmation and
+    // parsing. A blocked browser API may not honor abort until it wakes.
     const timer = setTimeout(() => controller.abort(), 30000)
+    const aborted = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener("abort", () => reject(new MediaError("timeout", 408)), {
+        once: true,
+      })
+    })
     try {
-      if (!quota) await refresh()
-      const parsed = await request<ParsedMedia>("parse", { url: value }, controller.signal)
+      if (!quota && !hasQuota) await Promise.race([refresh(controller.signal), aborted])
+      if (parsing.current !== controller || controller.signal.aborted) return
+      const parsed = await Promise.race([
+        request<ParsedMedia>("parse", {
+          body: { url: value },
+          signal: controller.signal,
+        }),
+        aborted,
+      ])
       if (parsing.current !== controller) return
       track("media_parse_success", { elapsedMs: Date.now() - started })
       setMedia(parsed)
@@ -103,43 +172,53 @@ export function useMediaDownloader(entry: Entry) {
     }
   }
 
-  // Restore only the active page's task. A new incoming link should be parsed for free
-  // and must never trigger a paid action or expose a previous download.
+  // Keep the saved ID on transport errors. Only a definitive response can
+  // replace or discard it. Reading a task never submits a paid request.
   const bootstrap = useRef({ parse, show })
+  const [attempt, setAttempt] = useState(0)
   useEffect(() => {
+    quotaVersion.current++
     let disposed = false
     async function init() {
+      const incoming = new URLSearchParams(window.location.search).get("url")
+      const saved = savedTask(storageKey)
       try {
+        // Ordinary SEO visits have no owner or ledger until the first valid
+        // input. A saved task counts as an explicit recovery request.
+        if (!saved) {
+          if (incoming) await bootstrap.current.parse(incoming)
+          else if (attempt > 0) await refresh()
+          return
+        }
+        setActivated(true)
+        const version = ++quotaVersion.current
         const snapshot = await loadQuota()
         if (disposed) return
-        setQuota(snapshot.quota)
-        setKnown(snapshot.tasks)
-        const incoming = new URLSearchParams(window.location.search).get("url")
-        const saved = savedTask(storageKey)
-        if (
-          saved &&
-          snapshot.tasks.some(
-            (t) =>
-              t.downloadId === saved && (!incoming || t.videoId === canonicalUrl(incoming)?.videoId)
-          )
-        ) {
-          const restored = await request<TaskResponse>("downloads/" + saved + "?restore=1")
-          if (disposed || !restored.media) return
+        if (version === quotaVersion.current) {
+          setQuota(snapshot.quota)
+          setKnown(snapshot.tasks)
+        }
+        const restored = await readSavedTask(saved, incoming)
+        if (disposed) return
+        if (restored) {
           const item = restored.task
           setMedia(restored.media)
           setType(item.format.type)
           setFormat(item.format)
           const prefix = restored.media.kind === "short" ? "shorts/" : "watch?v="
           setUrl(incoming ?? "https://www.youtube.com/" + prefix + item.videoId)
-          setQuota(restored.quota)
+          if (version === quotaVersion.current) setQuota(restored.quota)
           track("download_task_reused", { type: item.format.type, format: item.format.extension })
           bootstrap.current.show(item)
-        } else if (incoming) {
-          await bootstrap.current.parse(incoming)
+          return
         }
+        savedTask(storageKey, "")
+        if (incoming) await bootstrap.current.parse(incoming, true)
       } catch (error: unknown) {
-        const code = errorCode(error, "restore")
-        if (!disposed) setFailure(code)
+        const code = errorCode(error, saved ? "restore" : "quota")
+        if (disposed) return
+        if (saved || incoming) setRestoreFailure(code)
+        else setFailure(code)
       } finally {
         if (!disposed) setInitialized(true)
       }
@@ -149,7 +228,20 @@ export function useMediaDownloader(entry: Entry) {
       disposed = true
       parsing.current?.abort()
     }
-  }, [storageKey])
+  }, [storageKey, attempt, refresh])
+
+  // Retrying a failed restore keeps its handle. After selection, only reload
+  // the allowance so a failed quota refresh cannot discard the user's choice.
+  function retryRead() {
+    setFailure(undefined)
+    setRestoreFailure(undefined)
+    if (media || (url && !restoreFailure)) {
+      void refresh().catch((error: unknown) => setFailure(errorCode(error, "quota")))
+      return
+    }
+    setInitialized(false)
+    setAttempt((n) => n + 1)
+  }
 
   // Expiration also returns any outstanding holds. Refresh without a visibility change
   // so an open formats panel cannot offer a new charged task as a free resume.
@@ -158,7 +250,7 @@ export function useMediaDownloader(entry: Entry) {
     quota?.resetAt ?? Infinity
   )
   useEffect(() => {
-    if (!initialized) return
+    if (!initialized || !activated || parseStarted) return
     function sync() {
       if (!document.hidden) void refresh().catch((e: unknown) => setFailure(errorCode(e, "quota")))
     }
@@ -172,7 +264,7 @@ export function useMediaDownloader(entry: Entry) {
       document.removeEventListener("visibilitychange", sync)
       window.removeEventListener("online", sync)
     }
-  }, [initialized, resetAt, refresh])
+  }, [initialized, activated, parseStarted, resetAt, refresh])
 
   useEffect(() => {
     if (!lockedUntil) return
@@ -206,9 +298,10 @@ export function useMediaDownloader(entry: Entry) {
         return
       }
       track("download_task_reused")
-      show(reusable)
+      show(reusable, "reuse")
       return
     }
+    if (!quota?.remaining) return
     await job.start(media, format)
     await refresh().catch((e: unknown) => setFailure(errorCode(e, "quota")))
   }
@@ -221,10 +314,13 @@ export function useMediaDownloader(entry: Entry) {
     parseStarted,
     url,
     initialized,
+    retryRead,
     lockedUntil,
     job,
     reusable,
-    failure: failure ?? job.failure,
+    canRetryRead:
+      initialized && activated && !parseStarted && ((!quota && !job.waiting) || !!restoreFailure),
+    failure: restoreFailure ?? failure ?? job.failure,
     reset,
     parse,
     start,

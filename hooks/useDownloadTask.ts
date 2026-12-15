@@ -12,7 +12,7 @@ import {
 } from "@/lib/media/task"
 import { errorCode, request, savedTask, retryDelay } from "@/components/downloader/shared"
 
-export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
+export function useDownloadTask(key: string, beginQuotaRead: () => (q: Quota) => void) {
   const [task, setTask] = useState<TaskView>()
   const [file, setFile] = useState("")
   const [paused, setPaused] = useState(false)
@@ -25,26 +25,36 @@ export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
   const failures = useRef(0)
   const action = useRef(false)
   const restorePending = useRef(false)
+  const pauseKey = key + "-paused"
 
   const show = useCallback(
-    (next: TaskView, preservePause = false) => {
+    (next: TaskView, source: "restore" | "start" | "response" | "reuse" = "restore") => {
       active.current = next.downloadId
-      restorePending.current = !preservePause && next.status !== "creating"
+      // A persisted creating task can already have a paid receipt. Its first
+      // status GET performs reconciliation even beyond the polling deadline.
+      restorePending.current = source === "restore" || source === "reuse"
+      // If B was paused before the server resolved it to A, carry the pause
+      // across that same alias resolution, but never to a different start.
+      const previous = savedTask(key)
+      const wasPaused = !!previous && savedTask(pauseKey) === previous
+      const keepPause = wasPaused && (source === "restore" || source === "response")
       savedTask(key, next.downloadId)
+      savedTask(pauseKey, keepPause ? next.downloadId : "")
+      if (source !== "response") setPaused(keepPause)
       setFile("")
       setFailure(undefined)
-      if (!preservePause) setPaused(false)
       setTask(next)
       setNow(Date.now())
       setRetryAt(Date.now() + next.retryAfterMs)
       failures.current = 0
     },
-    [key]
+    [key, pauseKey]
   )
 
   function clear() {
     active.current = ""
     savedTask(key, "")
+    savedTask(pauseKey, "")
     setFile("")
     setTask(undefined)
     setPaused(false)
@@ -72,7 +82,13 @@ export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
       setFailure(undefined)
     } catch (error: unknown) {
       const code = errorCode(error, "file")
-      if (active.current === id) setFailure(code)
+      if (active.current !== id) return
+      if (code === "expired") {
+        setFile("")
+        setTask((previous) => (previous ? { ...previous, status: "expired" } : undefined))
+        return
+      }
+      setFailure(code)
     }
   }, [])
 
@@ -84,6 +100,7 @@ export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
     async (id: string) => {
       if (inFlight.current || active.current !== id || document.hidden || !navigator.onLine) return
       inFlight.current = true
+      const onQuota = beginQuotaRead()
       setChecking(true)
       try {
         const response = await request<TaskResponse>("downloads/" + id)
@@ -93,6 +110,7 @@ export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
         if (next.downloadId !== id) {
           active.current = next.downloadId
           savedTask(key, next.downloadId)
+          if (savedTask(pauseKey) === id) savedTask(pauseKey, next.downloadId)
         }
         onQuota(response.quota)
         setNow(Date.now())
@@ -123,7 +141,7 @@ export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
         setChecking(false)
       }
     },
-    [onQuota, key]
+    [beginQuotaRead, key, pauseKey]
   )
 
   const expired = !!task && (task.status === "expired" || now >= task.expiresAt)
@@ -191,27 +209,30 @@ export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
   }, [task, waiting, checking, paused, retryAt, check])
 
   // One explicit user action creates one request. If the response is lost, inspect the
-  // same request ID; automatic retries can spend another 10 credits.
+  // same request ID; a gateway error may hide an accepted charge.
   async function start(media: ParsedMedia, format: Format) {
     if (action.current || Date.now() < retryAt) return
     action.current = true
+    const onQuota = beginQuotaRead()
     const requestId = crypto.randomUUID()
     const started = Date.now()
-    show({
-      downloadId: requestId,
-      videoId: media.videoId,
-      status: "creating",
-      format,
-      createdAt: started,
-      expiresAt: started + LINK_TTL_MS,
-      retryAfterMs: 30000,
-    })
+    show(
+      {
+        downloadId: requestId,
+        videoId: media.videoId,
+        status: "creating",
+        format,
+        createdAt: started,
+        expiresAt: started + LINK_TTL_MS,
+        retryAfterMs: 30000,
+      },
+      "start"
+    )
     try {
-      const response = await request<TaskResponse>(
-        "downloads",
-        { parseId: media.parseId, formatId: format.id, type: format.type, requestId },
-        AbortSignal.timeout(30000)
-      )
+      const response = await request<TaskResponse>("downloads", {
+        body: { parseId: media.parseId, formatId: format.id, type: format.type, requestId },
+        signal: AbortSignal.timeout(30000),
+      })
       if (active.current !== requestId) return
       if (response.reused || response.task.status === "preparing") {
         track(response.reused ? "download_task_reused" : "download_task_created", {
@@ -220,7 +241,7 @@ export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
         })
       }
       // A user may have stopped waiting while the creation POST was still in flight.
-      show(response.task, true)
+      show(response.task, "response")
       onQuota(response.quota)
     } catch (error: unknown) {
       const code = errorCode(error, "create")
@@ -229,7 +250,7 @@ export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
       // original request ID or offer a second POST on a transport error.
       if (
         error instanceof MediaError &&
-        !["unknown", "invalid_response", "timeout", "offline"].includes(code)
+        !["unknown", "invalid_response", "timeout", "offline", "service"].includes(code)
       ) {
         track("download_failed", { reason: error.code })
         clear()
@@ -261,6 +282,7 @@ export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
     retryIn: Math.max(0, Math.ceil((retryAt - now) / 1000)),
     pause: () => {
       track("download_wait_stopped", { elapsedMs: elapsed })
+      savedTask(pauseKey, active.current)
       setPaused(true)
     },
     checkAgain: () => task && check(task.downloadId),
