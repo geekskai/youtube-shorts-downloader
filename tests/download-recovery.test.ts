@@ -605,50 +605,129 @@ test("R42: first parse deadline includes bootstrap and ignores a late quota resp
   assert.equal(page.model.media?.videoId, page.media.videoId)
 })
 
-test("R52: a terminal check commits after a newer quota read and refreshes the released slot", async (t) => {
-  const { page, state, start } = session(t)
-  await start()
-  await page.mount()
-  const original = globalThis.fetch
-  let resume!: () => void
-  const blocked = new Promise<void>((resolve) => {
-    resume = resolve
-  })
-  Object.assign(page.quota, { used: 2, remaining: 0, pending: 1 })
-  let reads = 0
-  t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
-    if (path.endsWith("/quota")) {
-      reads++
-      return snapshot(page.quota, page.quota.pending ? [state.task] : [])
-    }
-    if (path.endsWith(state.task.downloadId)) {
-      await blocked
-      Object.assign(page.quota, { pending: 0, remaining: 1 })
-      return Response.json({
-        task: { ...state.task, status: "failed", error: "retry" },
-        quota: page.quota,
+for (const scenario of ["R52", "R65", "R66"]) {
+  test(
+    scenario +
+      ": a terminal check commits after a newer quota read and refreshes the released slot",
+    async (t) => {
+      const { page, state, start } = session(t)
+      await start()
+      await page.mount()
+      const original = globalThis.fetch
+      let resume!: () => void
+      const blocked = new Promise<void>((resolve) => {
+        resume = resolve
       })
+      Object.assign(page.quota, { used: 2, remaining: 0, pending: 1 })
+      let reads = 0
+      t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+        if (path.endsWith("/quota")) {
+          reads++
+          return snapshot(page.quota, page.quota.pending ? [state.task] : [])
+        }
+        if (path.endsWith(state.task.downloadId)) {
+          await blocked
+          Object.assign(page.quota, { pending: 0, remaining: 1 })
+          return Response.json({
+            task: { ...state.task, status: "failed", error: "retry" },
+            quota: page.quota,
+          })
+        }
+        return original(path, init)
+      })
+      let pending: Promise<unknown> | undefined
+      await act(async () => {
+        pending = page.model.job.checkAgain()
+      })
+      if (scenario === "R52")
+        await act(async () => {
+          page.window.dispatchEvent(new page.window.Event("online"))
+        })
+      else {
+        await act(async () => page.model.job.pause())
+        await act(async () => page.model.back())
+        if (scenario === "R66")
+          await act(async () => page.model.setFormat({ ...page.format, id: "other" }))
+      }
+      assert.equal(page.model.quota?.remaining, 0)
+      await act(async () => {
+        resume()
+        await pending
+      })
+      assert.equal(page.model.job.task?.status, scenario === "R52" ? "failed" : undefined)
+      if (scenario === "R66") assert.equal(page.model.format?.id, "other")
+      assert.equal(reads, 2)
+      assert.equal(page.model.quota?.remaining, 1)
+      assert.equal(page.model.quota?.pending, 0)
+      assert.equal(state.creates, 1)
     }
-    return original(path, init)
-  })
-  let pending: Promise<unknown> | undefined
-  await act(async () => {
-    pending = page.model.job.checkAgain()
-  })
-  await act(async () => {
-    page.window.dispatchEvent(new page.window.Event("online"))
-  })
-  assert.equal(page.model.quota?.remaining, 0)
-  await act(async () => {
-    resume()
-    await pending
-  })
-  assert.equal(page.model.job.task?.status, "failed")
-  assert.equal(reads, 2)
-  assert.equal(page.model.quota?.remaining, 1)
-  assert.equal(page.model.quota?.pending, 0)
-  assert.equal(state.creates, 1)
-})
+  )
+}
+for (const regenerate of [false, true]) {
+  test(
+    (regenerate ? "R68" : "R67") +
+      ": a file 410 invalidates cached ready tasks before explicit regeneration",
+    async (t) => {
+      const { page, state, start } = session(t)
+      await start()
+      state.task.status = "ready"
+      state.task.readyAt = Date.now()
+      Object.assign(page.quota, { pending: 0, used: 1, remaining: 2 })
+      const original = globalThis.fetch
+      let reads = 0,
+        creates = 0
+      const oldId = state.task.downloadId
+      t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+        if (path.endsWith("/file")) return Response.json({ error: "expired" }, { status: 410 })
+        if (path.endsWith("/quota")) {
+          reads++
+          return snapshot(page.quota, [state.task])
+        }
+        if (path.endsWith("/downloads") && init.method === "POST") {
+          creates++
+          assert.ok(reads >= 3)
+          const { requestId } = JSON.parse(String(init.body))
+          assert.notEqual(requestId, oldId)
+          return Response.json({
+            task: { ...state.task, downloadId: requestId, status: "preparing", readyAt: undefined },
+            quota: page.quota,
+          })
+        }
+        return original(path, init)
+      })
+      await page.mount()
+      assert.equal(page.model.job.expired, true)
+      assert.equal(creates, 0)
+      if (!regenerate) {
+        await act(async () => page.model.back())
+        assert.equal(page.model.reusable, undefined)
+        assert.equal(page.model.format?.id, page.format.id)
+        assert.equal(creates, 0)
+        return
+      }
+      Object.assign(page.quota, { used: 3, remaining: 0 })
+      await act(async () => page.model.start())
+      assert.equal(reads, 2)
+      assert.equal(creates, 0)
+      Object.assign(page.quota, { used: 1, remaining: 2 })
+      // Exercise the actual expired panel and two clicks in the same turn.
+      await page.mountDownloader()
+      const generate = Array.from<HTMLButtonElement>(page.document.querySelectorAll("button")).find(
+        (button) => button.textContent === messages.MediaDownloader.generate
+      )
+      assert.ok(generate && !generate.disabled)
+      assert.equal(creates, 0)
+      await act(async () => {
+        generate.click()
+        generate.click()
+      })
+      assert.equal(creates, 1)
+      assert.equal(reads, 5)
+      assert.equal(generate.isConnected, false)
+      assert.notEqual(page.window.sessionStorage.getItem("active-media-home"), oldId)
+    }
+  )
+}
 
 test("R53: the rendered retry button continues parsing after the first quota deadline", async (t) => {
   const page = browser(t)

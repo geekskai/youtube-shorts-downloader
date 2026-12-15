@@ -9,6 +9,7 @@ import {
   reconcileDownloads,
   applyConfirmedCost,
   claimDispatch,
+  settlePending,
 } from "../lib/media/provider"
 import { GET as scan } from "../app/api/cron/download-reconcile/route"
 import { normalizeMedia } from "../lib/media/lumox"
@@ -588,6 +589,183 @@ describe(
           assert.equal(result.quota.remaining, 3)
           assert.equal(state.posts, 1)
           assert.equal(await charges(), 1)
+        }
+      )
+    }
+
+    for (const cron of [true, false]) {
+      test(
+        (cron ? "R55" : "R56") +
+          ": rejection survives a failed delivery write and a later positive probe",
+        async (t) => {
+          const { state, start, advance, check, file, owner } = await fixture(t)
+          await start()
+          advance(31)
+          state.historyMime = "audio/mp4"
+          if (cron) {
+            state.writeFailures = 1
+            await reconcileDownloads()
+          } else {
+            state.ready = false
+            state.beforeProbe = async () => {
+              state.writeFailures = 3
+            }
+            await check()
+            state.beforeProbe = undefined
+          }
+          assert.equal(state.writeFailures, 0)
+          state.ready = true
+          advance(33)
+          const result = await check()
+          assert.equal(result.task.error, "invalid_format")
+          assert.equal(result.task.status, "failed")
+          assert.equal(result.quota.used, 0)
+          assert.equal((await readQuota(owner)).quota.remaining, 3)
+          await assert.rejects(file(), /expired/)
+          assert.equal(await charges(), 1)
+          assert.equal(state.posts, 1)
+        }
+      )
+    }
+
+    for (const changed of [false, true]) {
+      test(
+        (changed ? "R58" : "R57") + ": a failed task write cannot lose the first history fee",
+        async (t) => {
+          const { state, start, owner, advance } = await fixture(t)
+          state.header = ""
+          state.body = -1
+          state.historyFee = 1
+          state.historyMime = "audio/mp4"
+          await start()
+          state.writeFailures = 1
+          if (changed) state.historyFailures = 4
+          await reconcileDownloads()
+          if (changed) {
+            // The first fee only reached the recovery queue. The next exact
+            // lookup reports zero, which cannot authorize an automatic refund.
+            const [queued] = await getDb().select().from(operations)
+            assert.equal(queued.deferredFee, 1)
+            state.historyFee = 0
+            advance(301)
+            await reconcileDownloads()
+            assert.equal(state.history, 2)
+          }
+          const [row] = await getDb().select().from(operations)
+          assert.equal(row.netCost, 1)
+          assert.equal(row.historyCost, changed ? 0 : 1)
+          if (changed) assert.equal(row.review, true)
+          assert.equal(await charges(), 1)
+          assert.equal((await readQuota(owner)).quota.remaining, 3)
+          assert.equal(state.posts, 1)
+        }
+      )
+    }
+    for (const purge of [false, true]) {
+      test(
+        (purge ? "R60" : "R59") +
+          ": history recovery survives first settlement" +
+          (purge ? " and cleanup" : ""),
+        async (t) => {
+          const { state, start, owner, input, advance, check } = await fixture(t)
+          state.settlementFailures = 3
+          await start()
+          state.historyFailures = 4
+          state.historyFee = 2
+          state.historyStatus = 2
+          state.ready = false
+          advance(31)
+          assert.equal((await check()).quota.remaining, 3)
+          const [before] = await getDb().select().from(operations)
+          assert.equal(before.status, "settlement_pending")
+          assert.ok(before.review && before.nextCheck !== null)
+          await settlePending(owner, input.requestId)
+          if (purge) {
+            advance(1300)
+            await cleanExpiredMedia()
+            assert.equal((await getDb().select().from(tasks)).length, 0)
+            await reconcileDownloads()
+            assert.equal(state.history, 2)
+            const { rows } = await listCostReviews()
+            assert.equal(rows[0].history, 2)
+            assert.equal(rows[0].net, 1)
+          } else {
+            const [after] = await getDb().select().from(operations)
+            assert.equal(after.status, "settled")
+            assert.ok(after.nextCheck !== null)
+          }
+          assert.equal(await charges(), 1)
+          assert.equal(state.posts, 1)
+        }
+      )
+    }
+    for (const count of [50, 100]) {
+      test(
+        (count === 50 ? "R61" : "R62") +
+          ": live delivery gets time despite " +
+          count +
+          " overdue costs",
+        async (t) => {
+          const { state, start, owner, advance } = await fixture(t)
+          await start()
+          const [paid] = await getDb().select().from(operations)
+          const rows = Array.from({ length: count }, (_, i) => ({
+            ...paid,
+            owner: randomUUID(),
+            taskId: randomUUID(),
+            recordId: String(i + 100),
+            headerCost: null,
+            bodyCost: null,
+            cost: null,
+            netCost: null,
+            review: true,
+            status: "reconciliation_required" as const,
+            nextCheck: Date.now() - 1000,
+          }))
+          await getDb().insert(operations).values(rows)
+          await getDb()
+            .update(budgets)
+            .set({ reserved: count * 10 })
+          state.historyStatus = 2
+          advance(count === 50 ? 540 : 60)
+          for (let i = 0; i < count / 50; i++) {
+            if (i) advance(300)
+            const scan = await reconcileDownloads()
+            assert.ok(scan.scanned <= 50 && scan.scanned > 1)
+          }
+          assert.equal((await readQuota(owner)).quota.remaining, 3)
+          assert.equal((await getDb().select().from(tasks))[0].data.status, "failed")
+          assert.equal(await charges(), 1 + count * 10)
+          assert.equal(state.posts, 1)
+        }
+      )
+    }
+
+    for (const invalid of [false, true]) {
+      test(
+        (invalid ? "R64" : "R63") + ": resume page four at Retry-After before authorizing delivery",
+        async (t) => {
+          const { state, start, advance, check, file } = await fixture(t)
+          state.header = ""
+          state.body = -1
+          state.historyFee = 1
+          state.historyPage = 4
+          state.historyMime = invalid ? "audio/mp4" : "video/mp4"
+          state.throttled = true
+          await start()
+          advance(6)
+          const first = await check()
+          assert.equal(first.task.retryAfterMs, 5000)
+          assert.equal(first.quota.used, 0)
+          state.throttled = false
+          advance(5)
+          const second = await check()
+          assert.deepEqual(state.pages, [1, 2, 3, 4])
+          assert.equal(second.task.status, invalid ? "failed" : "ready")
+          assert.equal(second.quota.used, invalid ? 0 : 1)
+          if (invalid) await assert.rejects(file(), /expired/)
+          assert.equal(await charges(), 1)
+          assert.equal(state.posts, 1)
         }
       )
     }
