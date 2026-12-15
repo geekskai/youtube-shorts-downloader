@@ -1,0 +1,25 @@
+name: Download regression
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  media:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node .yarn/releases/yarn-3.6.1.cjs install --immutable
+      - name: Run media tests against private PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          pg="$(pg_config --bindir)"
+          db="$(mktemp -d)"
+          export PGUSER=media_test MEDIA_TEST_PG_SOCKET="$db/.s.PGSQL.55451"
+          "$pg/initdb" -D "$db/data" -U "$PGUSER" -A trust -E UTF8 --locale=C
+          "$pg/pg_ctl" -D "$db/data" -l "$db/log" -o "-p 55451 -k $db -h ''" -w start
+          trap '"$pg/pg_ctl" -D "$db/data" -m fast -w stop' EXIT
+          node .yarn/releases/yarn-3.6.1.cjs test:media
