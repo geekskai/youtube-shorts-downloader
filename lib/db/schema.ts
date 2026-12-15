@@ -91,6 +91,11 @@ export const operations = pgTable(
       .notNull()
       .references(() => budgets.day),
     reserved: integer("reserved").notNull(),
+    // Keep timing on the permanent operation after the temporary URL is purged.
+    // Legacy rows lack measurements and must not look like instant downloads.
+    requestedAt: bigint("requested_at", { mode: "number" }),
+    readyMs: bigint("ready_ms", { mode: "number" }),
+    hd: boolean("hd"),
     videoId: text("video_id").notNull(),
     resourceType: text("resource_type").notNull(),
     formatId: text("format_id").notNull(),
@@ -124,6 +129,7 @@ export const operations = pgTable(
       "media_operation_amounts",
       sql`${t.reserved} > 0 AND ${t.cost} >= 0 AND ${t.netCost} >= 0`
     ),
+    index("media_operation_day").on(t.day),
     index("media_unsettled")
       .on(t.nextCheck)
       .where(sql`${t.nextCheck} is not null`),
@@ -157,3 +163,16 @@ export const rateEvents = pgTable(
   },
   (t) => [index("media_rate_window").on(t.scope, t.at), index("media_rate_expiry").on(t.at)]
 )
+
+// A pause applies to the shared provider account. No secrets or URLs belong here.
+export const pauses = pgTable("media_creation_pauses", {
+  reason: integer("reason").primaryKey(),
+  until: millis("until_ms"),
+})
+
+// Only aggregate valid upstream parse attempts. No new per-visitor history.
+export const parseStats = pgTable("media_parse_stats", {
+  day: date("day").primaryKey(),
+  attempts: integer("attempts").notNull(),
+  successes: integer("successes").notNull(),
+})
