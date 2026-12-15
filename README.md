@@ -61,26 +61,48 @@ Open [http://localhost:3000](http://localhost:3000) (exact port may vary).
 
 ### Downloader configuration
 
-The six download pages require a Node.js server and a shared Redis ledger. Set these server-only variables in `.env.local` for development or in the deployment environment. Use separate credentials and storage for test and production.
+Use Node.js 22.9+ with native WebSocket support. All six tools share one Neon PostgreSQL ledger. Keep these variables server-side and use separate development, preview and production databases.
 
 | Variable | Purpose |
 | --- | --- |
-| `LUMOX_API_KEY` | Access token for the [Lumox YouTube Downloader API](https://www.lumoxtools.com/api-docs). |
-| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | HTTPS REST endpoint and read/write token with Lua scripting support. |
-| `MEDIA_COOKIE_SECRET` | Random signing secret of at least 32 characters, shared by all instances. Rotation resets anonymous identities. |
-| `LUMOX_DAILY_CREDITS` | Daily provider credit budget. New tasks require 10 available credits, the documented creation price. The service reconciles discounts using the actual reported cost. A missing value or a value below 10 disables new tasks. |
-| `LUMOX_LOW_BALANCE` | Optional warning threshold in credits. Defaults to 100. |
+| `DATABASE_URL` | Pooled Neon connection string for the Next.js server, including TLS options. |
+| `DATABASE_URL_UNPOOLED` | Direct connection to the **same** Neon branch, required only for migrations. |
+| `MEDIA_COOKIE_SECRET` | Random signing secret of at least 32 characters shared across instances. Rotation resets anonymous identities. |
+| `LUMOX_API_KEY` | Server token for the [Lumox downloader API](https://www.lumoxtools.com/api-docs). Never needed by tests. |
+| `LUMOX_DAILY_CREDITS` | Positive integer UTC-day budget. Missing, invalid or insufficient budget blocks new tasks. |
+| `LUMOX_MAX_CREATE_COST` | Worst-case cost per creation, defaults to 10. Do not lower it based on a temporary VIP discount. |
+| `LUMOX_LOW_BALANCE` | Optional low-balance warning threshold, defaults to 100. |
+| `DOWNLOAD_CREATION_ENABLED` | Set to `false` to block new creations while keeping reads, recovery and settlement available. |
+| `CRON_SECRET` | Random secret for scheduled cleanup and reconciliation. Both routes reject missing or incorrect bearer tokens. |
 
-Keep these values out of browser bundles and logs. Each signed browser identity gets three downloads per UTC day across all formats. A pending request holds one slot until readiness, confirmed failure or expiry. Clearing cookies changes the identity. The shared credit ceiling limits total spend even when identities change.
+### Database setup and cutover
 
-If a creation request times out, check the original task and the provider's records before retrying. The service keeps the credit allocation when the outcome is unknown. Only a matching provider record ID can restore a file.
+1. Set the server variables locally in `.env.local` or inject them into the appropriate deployment environment. Keep creation disabled during migration. Keep the migration role out of the serving environment.
+2. Review the versioned SQL in [drizzle](./drizzle). Run `yarn db:migrate` using the direct connection on an isolated branch first. For future schema changes, edit [schema.ts](./lib/db/schema.ts), run `yarn db:generate` and review the diff. Builds never migrate a database.
+3. For a first deployment use an empty application database. If a previous ledger already contains live traffic, freeze new creations, snapshot and reconcile outstanding tasks, aliases, current UTC usage and provider reservations before enabling writes. The initial migration creates tables only. Never run two independent writable ledgers or switch back to stale balances.
+4. Verify the quota route and both cron routes, the daily budget and the connection target before enabling creation. On failure disable new creation and retain the database for reconciliation.
 
-Run the offline tests from the project root after installing dependencies.
+Each signed browser gets three free files per UTC day across all formats. Registration and its five-file allowance are a later phase. A pending task holds one slot until readiness, confirmed failure or link expiry. A task can transition to ready only once. A fresh request ID for the same active selection is an alias. Replays of expired IDs cannot create files. Clearing cookies changes the anonymous identity.
+
+### Recovery and cost review
+
+- A create transaction reserves both budgets. An independent conditional update grants one send right. Never retry a billable POST after a timeout. A missing database blocks dispatch. If the response is lost, check the original ID and its receipt.
+- [Vercel schedules](./vercel.json) invoke `GET /api/cron/download-reconcile` every 15 minutes and `GET /api/cron/cleanup` daily at 02:15 UTC with `Authorization: Bearer <CRON_SECRET>`. Verify [schedule limits](https://vercel.com/docs/schedules/cron-jobs/usage-and-pricing) before rollout. A daily-only plan needs an external 15-minute scheduler and removal of that entry from Vercel cron configuration.
+- Reconciliation handles up to 50 due operations per invocation. It releases only provably unsent reservations, settles known charges and looks up missing costs by exact provider record and selection. Unknown dispatches with no trusted record require manual investigation. File failure alone never implies a provider refund.
+- Cleanup removes expired parses, short-lived tasks, old usage and rate events. Validity is enforced on reads. Small request ID mappings and provider accounting records survive cleanup to prevent replays and preserve audit evidence. Define their long-term retention before deleting historical identities.
+- Run `yarn db:review` from a trusted terminal to inspect up to 100 flagged or pending operations. This command is read-only by default. Do not infer ownership from timestamps or video IDs. Use `yarn db:review --after <owner>:<taskId>` with the printed cursor for the next page or `yarn db:review --task <taskId>` to inspect a specific operation.
+- For a `reconciliation_required` operation with no initial settlement, verify the dispatch and fee against independent provider evidence. Run `yarn db:review --resolve < evidence.json` with the fields below plus the original `videoId`, `resourceType` and `formatId`. Only a confirmed uncharged refusal without a provider record permits `recordId: null` with `finalCost: 0`. An unknown outcome stays on hold. Never submit another download to recover a receipt.
+- Only after independently verifying a final provider amount, `yarn db:review --apply < evidence.json` accepts one JSON object with `owner` and `taskId` UUIDs, the original numeric-string `recordId`, stable `evidenceId`, increasing integer `revision`, nonnegative integer `finalCost` and a short `reason`. Use the final amount, not the delta. This appends one correction to the original UTC budget. Duplicate evidence is ignored and contradictory revisions are flagged. Never put secrets, signed links or media in evidence.
+
+### Automated verification
+
+Run `yarn test:media:unit` for browser and domain tests only. The full `yarn test:media` command and CI require PostgreSQL. Use a disposable Unix-socket instance with local trust or peer authentication and a role permitted to create databases. For example, adapt the socket path and local role as needed.
 
 ```bash
-node_modules/.bin/esbuild tests/*.test.ts --bundle --platform=node --packages=external --outdir=.next/media-tests --out-extension:.js=.cjs
-node --test .next/media-tests/*.test.cjs
+MEDIA_TEST_PG_SOCKET=/tmp/.s.PGSQL.5432 PGUSER=postgres yarn test:media
 ```
+
+The integration suite creates and drops its own randomly named database. It overrides the application URL and the provider token, intercepts provider requests and routes the Neon wire protocol to the local socket. The full command fails if the socket is missing or inaccessible.
 
 ## Project layout (high level)
 
