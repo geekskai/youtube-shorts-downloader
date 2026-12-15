@@ -13,7 +13,7 @@ const clarityProjectId = process.env.NEXT_PUBLIC_CLARITY_PROJECT_ID || "wrzw7w63
 
 export default function ClarityTracker() {
   useEffect(() => {
-    if (!clarityProjectId || window.__clarityInitialized) {
+    if (process.env.NODE_ENV !== "production" || !clarityProjectId || window.__clarityInitialized) {
       return
     }
 

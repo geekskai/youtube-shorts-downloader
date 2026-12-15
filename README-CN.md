@@ -59,6 +59,25 @@ yarn dev
 
 浏览器访问 [http://localhost:3000](http://localhost:3000)（端口以终端输出为准）。
 
+## 下载服务与数据库
+
+[迭代总方案 V3.0](./ITERATION_PLAN_V3.0.md) 汇总了六入口下载需求、开发状态和待验收清单。
+
+六个入口共用 Neon PostgreSQL。当前游客每天共用 3 次免费机会，按 UTC 自然日重置。登录账户的 5 次额度从 Phase 2 开始启用。
+
+1. 使用 Node.js 22.9 或更高版本。在本地 `.env.local` 配置 Neon 连接池地址 `DATABASE_URL` 和同一分支的直连迁移地址 `DATABASE_URL_UNPOOLED`。应用和迁移使用独立权限，密钥只在服务端使用。
+2. 切换前设置 `DOWNLOAD_CREATION_ENABLED=false`。检查 [Drizzle 迁移](./drizzle)，先在隔离分支执行 `yarn db:migrate`。若旧环境已有数据，先冻结创建并核对当日额度、任务、别名及未结算费用。建表命令不会导入历史账本。
+3. 配置至少 32 个字符的 `MEDIA_COOKIE_SECRET`、`LUMOX_API_KEY`、`LUMOX_DAILY_CREDITS` 和 `CRON_SECRET`。单次预占上限 `LUMOX_MAX_CREATE_COST` 默认 10，实际费用按可信凭据独立结算。
+4. [定时任务](./vercel.json) 每 5 分钟对账，每天清理临时数据。部署前应用 [0002 迁移](./drizzle/0002_delivery_recovery.sql)，用于保存交付失败和待复查的历史费用。每轮最多扫描 50 条，费用队列满时为临近过期的文件预留 10 个检查名额。确认文件无法交付时释放用户预占，保留上游实际支出。上线前核对 Vercel 套餐支持的频率。关闭新建不影响已有任务对账。用 `yarn db:review` 只读查看待核对记录，禁止用重新创建下载来恢复原任务。
+5. 用 `yarn db:review --after <owner>:<taskId>` 翻页，或用 `--task <taskId>` 查询指定任务。独立核实归属和费用后，首次补账用 `--resolve`，已结算费用调整用 `--apply`。仅在确认上游拒绝且未收费、没有记录号时，才可用空记录号和零费用释放预占。证据字段和输入方式见下方链接。
+6. 完整回归 `yarn test:media` 和 CI 必须运行 PostgreSQL 集成测试。传入本机测试库的 `MEDIA_TEST_PG_SOCKET` 和 `PGUSER`，缺少套接字时完整回归失败。测试创建独立临时数据库并拦截全部 Lumox 请求。只运行离线单元测试可用 `yarn test:media:unit`。
+
+详见[环境变量、上线切换、人工对账与测试说明](./README.md#downloader-configuration)。
+
+部署前按序执行至 [0003 迁移](./drizzle/0003_free_download_monitor.sql)。账户异常或余额为零时，新建暂停至少 5 分钟，原任务仍可查询和保存。可选服务端变量 `MEDIA_ALERT_WEBHOOK_URL` 指向 HTTPS 告警接收端，未配置时只写日志。
+
+每天 02:15 UTC 清理后汇总前一日数据。`yarn db:review --summary YYYY-MM-DD` 只读重算指定日期，不发送通知。额度比对仅覆盖当日和前一日，疑似重复收费需核对凭据后再调整。
+
 ## 目录结构（摘要）
 
 - `app/[locale]/` — 页面、布局与工具路由。
