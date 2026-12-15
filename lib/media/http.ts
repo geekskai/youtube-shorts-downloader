@@ -64,8 +64,14 @@ export async function api(
     const session = identity(req)
     if (!session && !bootstrap) throw new MediaError("conflict", 409)
     const owner = session ?? randomUUID()
+    // The tag cannot authenticate a request. It prevents an old tab from
+    // charging a different ledger if the HttpOnly cookie has been replaced.
+    const tag = signature("session:" + owner)
+    const expected = req.headers.get("x-media-session")
+    if (expected && expected !== tag) throw new MediaError("conflict", 409)
     const result = await handler(owner)
     const response = json(result)
+    if (bootstrap) response.headers.set("x-media-session", tag)
     if (!session) {
       response.cookies.set(cookieName, owner + "." + signature(owner), {
         httpOnly: true,

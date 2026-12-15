@@ -21,7 +21,7 @@ import {
   type Entry,
   type Format,
 } from "@/lib/media/formats"
-import { formatBytes, clock } from "./shared"
+import { formatBytes, clock, downloadLabel } from "./shared"
 import { DownloadProgress, ParseProgress } from "./DownloadProgress"
 import { SaveFile } from "./SaveFile"
 
@@ -46,6 +46,7 @@ function Options({ model, primary }: { model: Model; primary: string }) {
   const choices = compactFormats(items, format)
   const target = type === "audio" ? "MP3" : model.entry === "webm" ? "WebM" : "MP4"
   const remaining = quota?.remaining ?? 0
+  const label = downloadLabel(job.retryIn, !!reusable, !!format)
   const enabled = format && !media.isLive && !tooLarge(format) && (remaining > 0 || reusable)
   return (
     <>
@@ -141,16 +142,11 @@ function Options({ model, primary }: { model: Model; primary: string }) {
             onClick={() => void model.start()}
           >
             <Download size={18} aria-hidden />
-            {job.retryIn
-              ? t("retryIn", { seconds: job.retryIn })
-              : reusable
-                ? t("resume")
-                : format
-                  ? t("download", {
-                      format: format.extension.toUpperCase(),
-                      quality: format.quality,
-                    })
-                  : t("select")}
+            {t(label, {
+              seconds: job.retryIn,
+              format: format?.extension.toUpperCase() ?? "",
+              quality: format?.quality ?? "",
+            })}
           </button>
           {enabled && (
             <p className="text-center text-xs text-slate-300">{t(reusable ? "reuse" : "uses")}</p>
@@ -454,7 +450,7 @@ export default function MediaDownloader({ entry }: { entry: Entry }) {
               ) : job.waiting ? (
                 <DownloadProgress model={model} primary={primary} />
               ) : (
-                <p role="alert">{t("errors.retry")}</p>
+                !failure && <p role="alert">{t("errors.retry")}</p>
               )}
               {(!job.waiting || job.stopped) && (
                 <button

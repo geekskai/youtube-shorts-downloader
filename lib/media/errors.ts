@@ -1,18 +1,27 @@
-export type Failure =
-  | "invalid_url"
-  | "invalid_format"
-  | "unavailable"
-  | "restricted"
-  | "service"
-  | "busy"
-  | "limit"
-  | "expired"
-  | "pending"
-  | "offline"
-  | "invalid_file"
-  | "conflict"
-  | "retry"
-  | "unknown"
+const publicFailures = [
+  "invalid_url",
+  "invalid_format",
+  "unavailable",
+  "restricted",
+  "service",
+  "busy",
+  "limit",
+  "expired",
+  "pending",
+  "offline",
+  "timeout",
+  "invalid_response",
+  "invalid_file",
+  "conflict",
+  "retry",
+  "unknown",
+] as const
+export type Failure = (typeof publicFailures)[number]
+
+// A proxy may return an arbitrary error string. Never log or translate it.
+export function isFailure(value: unknown): value is Failure {
+  return publicFailures.some((code) => code === value)
+}
 
 // Only these public codes cross the API boundary. Provider messages may contain signed URLs.
 export class MediaError extends Error {

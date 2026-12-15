@@ -507,6 +507,8 @@
       "limit": "You’ve used today’s free downloads. You can still save an existing file.",
       "expired": "This selection has expired. Clear the link and check the formats again.",
       "pending": "The file is not ready yet.",
+      "timeout": "The request timed out. Check the current task or try again.",
+      "invalid_response": "We couldn’t read the server response. Check the current task or try again later.",
       "offline": "Connection interrupted. Check your network and try again.",
       "invalid_file": "Unable to read this file. Try saving it directly.",
       "conflict": "Please enable cookies and reload the page to recover your downloads.",

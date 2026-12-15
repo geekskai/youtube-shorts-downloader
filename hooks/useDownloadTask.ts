@@ -10,7 +10,7 @@ import {
   type TaskResponse,
   type TaskView,
 } from "@/lib/media/task"
-import { errorCode, request, savedTask } from "@/components/downloader/shared"
+import { errorCode, request, savedTask, retryDelay } from "@/components/downloader/shared"
 
 export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
   const [task, setTask] = useState<TaskView>()
@@ -24,10 +24,12 @@ export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
   const inFlight = useRef(false)
   const failures = useRef(0)
   const action = useRef(false)
+  const restorePending = useRef(false)
 
   const show = useCallback(
     (next: TaskView, preservePause = false) => {
       active.current = next.downloadId
+      restorePending.current = !preservePause && next.status !== "creating"
       savedTask(key, next.downloadId)
       setFile("")
       setFailure(undefined)
@@ -69,7 +71,8 @@ export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
       setFile(response.url)
       setFailure(undefined)
     } catch (error: unknown) {
-      if (active.current === id) setFailure(errorCode(error))
+      const code = errorCode(error, "file")
+      if (active.current === id) setFailure(code)
     }
   }, [])
 
@@ -86,26 +89,32 @@ export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
         const response = await request<TaskResponse>("downloads/" + id)
         if (active.current !== id) return
         const next = response.task
+        // A lost creation response may have reused another request's task.
+        if (next.downloadId !== id) {
+          active.current = next.downloadId
+          savedTask(key, next.downloadId)
+        }
         onQuota(response.quota)
         setNow(Date.now())
         setTask(next)
         setFailure(next.error)
         failures.current = next.error ? failures.current + 1 : 0
-        const backoff = [0, 3000, 5000, 10000][Math.min(3, failures.current)]
+        const backoff = retryDelay(failures.current)
         setRetryAt(
           Date.now() + Math.max(next.retryAfterMs, backoff, next.status === "creating" ? 3000 : 0)
         )
       } catch (error: unknown) {
+        const code = errorCode(error, "status")
         if (active.current !== id) return
         if (error instanceof MediaError && error.status === 410) {
           setTask((previous) => (previous ? { ...previous, status: "expired" } : undefined))
         } else {
-          setFailure(errorCode(error))
+          setFailure(code)
           setRetryAt(
             Date.now() +
               Math.max(
                 error instanceof MediaError ? error.retryAfterMs : 0,
-                [3000, 5000, 10000][Math.min(failures.current++, 2)]
+                retryDelay(++failures.current)
               )
           )
         }
@@ -114,7 +123,7 @@ export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
         setChecking(false)
       }
     },
-    [onQuota]
+    [onQuota, key]
   )
 
   const expired = !!task && (task.status === "expired" || now >= task.expiresAt)
@@ -143,25 +152,33 @@ export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
     if (!task || !waiting || paused || checking) return
     const id = task.downloadId
     let timeout: ReturnType<typeof setTimeout>
-    function schedule() {
+    // Returning or restoring may check once past 60s, without restarting
+    // polling. A manual pause, expiry and server retry delay still take priority.
+    const deadline = task.createdAt + AUTO_WAIT_MS
+    const expiresAt = task.expiresAt
+    function schedule(once = false) {
       clearTimeout(timeout)
       if (document.hidden || !navigator.onLine) return
       const delay = Math.max(0, retryAt - Date.now())
-      if (Date.now() + delay >= (task?.createdAt ?? 0) + AUTO_WAIT_MS) return
-      timeout = setTimeout(() => void check(id), delay)
+      if (Date.now() + delay >= expiresAt || (!once && Date.now() + delay >= deadline)) return
+      timeout = setTimeout(() => {
+        if (Date.now() >= expiresAt) return
+        restorePending.current = false
+        void check(id)
+      }, delay)
     }
     function resume() {
       if (document.hidden) return
       setNow(Date.now())
       if (navigator.onLine) {
         setFailure(undefined)
-        schedule()
+        schedule(true)
       } else {
         clearTimeout(timeout)
         setFailure("offline")
       }
     }
-    schedule()
+    schedule(restorePending.current)
     document.addEventListener("visibilitychange", resume)
     window.addEventListener("online", resume)
     window.addEventListener("offline", resume)
@@ -206,14 +223,20 @@ export function useDownloadTask(key: string, onQuota: (q: Quota) => void) {
       show(response.task, true)
       onQuota(response.quota)
     } catch (error: unknown) {
+      const code = errorCode(error, "create")
       if (active.current !== requestId) return
-      if (error instanceof MediaError && error.code !== "unknown") {
+      // A broken JSON response can hide an accepted charge. Never clear the
+      // original request ID or offer a second POST on a transport error.
+      if (
+        error instanceof MediaError &&
+        !["unknown", "invalid_response", "timeout", "offline"].includes(code)
+      ) {
         track("download_failed", { reason: error.code })
         clear()
         setFailure(error.code)
         setRetryAt(error.retryAfterMs ? Date.now() + error.retryAfterMs : 0)
       } else {
-        setFailure("unknown")
+        setFailure(code === "service" ? "unknown" : code)
         setTask((prev) => (prev ? { ...prev, status: "reconciling" } : undefined))
         setRetryAt(Date.now() + 3000)
       }

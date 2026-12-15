@@ -2,7 +2,7 @@
 import { track } from "@/components/downloader/events"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useDownloadTask } from "./useDownloadTask"
-import { errorCode, request, savedTask, type Snapshot } from "@/components/downloader/shared"
+import { errorCode, request, savedTask, loadQuota } from "@/components/downloader/shared"
 import {
   canonicalUrl,
   preferredFormat,
@@ -32,7 +32,11 @@ export function useMediaDownloader(entry: Entry) {
   // Do not leave the disconnected banner covering a task that is already active again.
   const updateTaskQuota = useCallback((value: Quota) => {
     setQuota(value)
-    setFailure((previous) => (previous === "offline" ? undefined : previous))
+    setFailure((previous) =>
+      previous && ["offline", "timeout", "invalid_response"].includes(previous)
+        ? undefined
+        : previous
+    )
   }, [])
   const job = useDownloadTask(storageKey, updateTaskQuota)
   const { show, clear } = job
@@ -57,7 +61,7 @@ export function useMediaDownloader(entry: Entry) {
   }
 
   const refresh = useCallback(async () => {
-    const snapshot = await request<Snapshot>("quota")
+    const snapshot = await loadQuota()
     updateTaskQuota(snapshot.quota)
     setKnown(snapshot.tasks)
     return snapshot
@@ -84,9 +88,10 @@ export function useMediaDownloader(entry: Entry) {
       setMedia(parsed)
       selectType(initialType, parsed)
     } catch (error: unknown) {
+      const code = errorCode(error, "parse")
       if (parsing.current !== controller) return
-      track("media_parse_failed", { reason: errorCode(error) })
-      setFailure(controller.signal.aborted ? "retry" : errorCode(error))
+      track("media_parse_failed", { reason: code })
+      setFailure(code)
       if (error instanceof MediaError && error.retryAfterMs)
         setLockedUntil(Date.now() + error.retryAfterMs)
     } finally {
@@ -105,7 +110,7 @@ export function useMediaDownloader(entry: Entry) {
     let disposed = false
     async function init() {
       try {
-        const snapshot = await request<Snapshot>("quota")
+        const snapshot = await loadQuota()
         if (disposed) return
         setQuota(snapshot.quota)
         setKnown(snapshot.tasks)
@@ -133,7 +138,8 @@ export function useMediaDownloader(entry: Entry) {
           await bootstrap.current.parse(incoming)
         }
       } catch (error: unknown) {
-        if (!disposed) setFailure(errorCode(error))
+        const code = errorCode(error, "restore")
+        if (!disposed) setFailure(code)
       } finally {
         if (!disposed) setInitialized(true)
       }
@@ -154,7 +160,7 @@ export function useMediaDownloader(entry: Entry) {
   useEffect(() => {
     if (!initialized) return
     function sync() {
-      if (!document.hidden) void refresh().catch((e: unknown) => setFailure(errorCode(e)))
+      if (!document.hidden) void refresh().catch((e: unknown) => setFailure(errorCode(e, "quota")))
     }
     const timer = Number.isFinite(resetAt)
       ? setTimeout(sync, Math.max(1000, resetAt - Date.now() + 100))
@@ -180,7 +186,7 @@ export function useMediaDownloader(entry: Entry) {
 
   function back() {
     clear()
-    void refresh().catch((e: unknown) => setFailure(errorCode(e)))
+    void refresh().catch((e: unknown) => setFailure(errorCode(e, "quota")))
   }
   const reusable = known.find(
     (t) =>
@@ -189,13 +195,14 @@ export function useMediaDownloader(entry: Entry) {
       t.format.id === format?.id &&
       t.expiresAt > Date.now()
   )
+  // Resolves after opening an existing task or submitting once and refreshing quota.
   async function start() {
     if (!media || !format) return
     setFailure(undefined)
     track("download_clicked", { type, format: format.extension, quality: format.quality })
     if (reusable) {
       if (reusable.expiresAt <= Date.now()) {
-        await refresh().catch((e: unknown) => setFailure(errorCode(e)))
+        await refresh().catch((e: unknown) => setFailure(errorCode(e, "quota")))
         return
       }
       track("download_task_reused")
@@ -203,7 +210,7 @@ export function useMediaDownloader(entry: Entry) {
       return
     }
     await job.start(media, format)
-    await refresh().catch((e: unknown) => setFailure(errorCode(e)))
+    await refresh().catch((e: unknown) => setFailure(errorCode(e, "quota")))
   }
   return {
     entry,

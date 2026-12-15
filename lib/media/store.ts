@@ -51,7 +51,34 @@ export async function readParse(owner: string, id: string): Promise<Parse> {
   return JSON.parse(raw)
 }
 
-// Expired tasks release their holds. Keep only a short tombstone for request replay.
+// Keep compact request mappings for the same 48 hours as the settlement
+// keys. Never retain a signed URL or a full media snapshot just for replay.
+export const RECEIPT_SECONDS = 48 * 60 * 60
+
+export type ProviderReceipt = {
+  recordId: string
+  cost?: number
+  reported?: number
+  budgetKey: string
+}
+
+// If the account CAS fails after a paid POST, a separate key lets a later
+// status check recover by exact record ID without storing the signed URL.
+export async function saveReceipt(owner: string, id: string, receipt: ProviderReceipt) {
+  await command(
+    "SET",
+    "media:receipt:" + owner + ":" + id,
+    JSON.stringify(receipt),
+    "EX",
+    RECEIPT_SECONDS
+  )
+}
+
+export async function readReceipt(owner: string, id: string): Promise<ProviderReceipt | null> {
+  const raw = await command<string | null>("GET", "media:receipt:" + owner + ":" + id)
+  return raw ? JSON.parse(raw) : null
+}
+
 function prune(account: Account, now: number) {
   for (const t of account.tasks) {
     if (t.expiresAt > now || t.status === "expired") continue
@@ -61,6 +88,11 @@ function prune(account: Account, now: number) {
     delete t.file
   }
   account.tasks = account.tasks.filter((t) => now < t.expiresAt + LINK_TTL_MS)
+  if (account.requests) {
+    for (const [id, receipt] of Object.entries(account.requests)) {
+      if (receipt.until <= now) delete account.requests[id]
+    }
+  }
   for (const key of Object.keys(account.used))
     if (key < new Date(now - 86400000).toISOString().slice(0, 10)) delete account.used[key]
 }
@@ -68,7 +100,7 @@ function prune(account: Account, now: number) {
 const compareAndSet = `
 local previous = redis.call('GET',KEYS[1]) or ''
 if previous ~= ARGV[1] then return 0 end
-redis.call('SET',KEYS[1],ARGV[2],'EX',172800)
+redis.call('SET',KEYS[1],ARGV[2],'EX',${RECEIPT_SECONDS})
 return 1`
 
 function decode(value: string | null): Account {
@@ -133,7 +165,7 @@ local amount=tonumber(ARGV[2])
 local spent=tonumber(redis.call('GET',KEYS[1]) or '0')
 if spent+amount>budget then return 0 end
 redis.call('INCRBY',KEYS[1],amount)
-redis.call('EXPIRE',KEYS[1],172800)
+redis.call('EXPIRE',KEYS[1],${RECEIPT_SECONDS})
 return 1`
 
 // Configure an explicit credit ceiling before enabling paid tasks. A timeout retains its
@@ -155,23 +187,28 @@ export async function reserveBudget() {
 // including after a records lookup. A timeout must never refund the same credits twice.
 const settle = `
 if redis.call('EXISTS',KEYS[1]) == 0 then return 0 end
-if not redis.call('SET',KEYS[2],ARGV[1],'EX',172800,'NX') then return 0 end
+if not redis.call('SET',KEYS[2],ARGV[1],'EX',${RECEIPT_SECONDS},'NX') then return 0 end
 return redis.call('INCRBY',KEYS[1],tonumber(ARGV[1])-tonumber(ARGV[2]))`
 
 export async function settleBudget(key: string, owner: string, id: string, cost: number) {
-  if (cost === MAX_CREATE_COST) return
   if (!Number.isSafeInteger(cost) || cost < 0) {
     console.warn("[media] invalid provider cost, retaining reservation")
     return
   }
   if (cost > MAX_CREATE_COST) console.error("[media] provider price exceeded reservation", { cost })
-  try {
-    await command("EVAL", settle, 2, key, key + ":" + owner + ":" + id, cost, MAX_CREATE_COST)
-  } catch (error: unknown) {
-    // A failed accounting adjustment cannot invalidate a successful file creation.
-    console.error("[media] manual budget reconciliation needed", {
-      cost,
-      reason: error instanceof Error ? error.name : "unknown",
-    })
+  // SET NX in the Lua script makes repeating a lost reply safe, including
+  // full-price charges. A settlement failure must not invalidate the file.
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await command("EVAL", settle, 2, key, key + ":" + owner + ":" + id, cost, MAX_CREATE_COST)
+      return
+    } catch (error: unknown) {
+      console.warn("[media] settlement write failed", {
+        attempt,
+        cost,
+        reason: error instanceof Error ? error.name : "unknown",
+      })
+      if (attempt === 3) console.error("[media] manual budget reconciliation needed", { id, cost })
+    }
   }
 }

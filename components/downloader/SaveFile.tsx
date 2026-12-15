@@ -6,7 +6,7 @@ import { Download, Share2, Play } from "lucide-react"
 import { MAX_SHARE_BYTES, type Format } from "@/lib/media/formats"
 import { downloadFileWithProgress, type Transfer } from "./downloadFileWithProgress"
 import { ProgressBar } from "./DownloadProgress"
-import { formatBytes } from "./shared"
+import { formatBytes, shareLabel } from "./shared"
 
 export function SaveFile({
   url,
@@ -178,7 +178,7 @@ export function SaveFile({
                 }
               >
                 {file ? <Share2 size={16} aria-hidden /> : <Play size={16} aria-hidden />}
-                {t(file ? "share" : transfer ? "cancel" : canShare ? "prepareShare" : "preview")}
+                {t(shareLabel(!!file, !!transfer, canShare))}
               </button>
             )}
           </>

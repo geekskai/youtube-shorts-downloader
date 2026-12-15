@@ -1,4 +1,4 @@
-import { test } from "node:test"
+import { test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { JSDOM } from "jsdom"
 import { act, createElement } from "react"
@@ -7,7 +7,12 @@ import { useMediaDownloader } from "../hooks/useMediaDownloader"
 import type { TaskView } from "../lib/media/task"
 
 // Exercise the real hooks with a simulated browser clock. No provider or credentials are needed.
-test("background, offline, Stop waiting and expiry keep the original download", async (t) => {
+test("background, offline, Stop waiting and expiry keep the original download", (t) =>
+  exerciseRecovery(t, 10000))
+test("foreground and restore each check once past 60s without restarting polling", (t) =>
+  exerciseRecovery(t, 70000))
+
+async function exerciseRecovery(t: TestContext, backgroundMs: number) {
   const dom = new JSDOM("<main></main>", {
     url: "https://example.invalid/",
     pretendToBeVisual: true,
@@ -25,6 +30,10 @@ test("background, offline, Stop waiting and expiry keep the original download", 
     previous[name] = Object.getOwnPropertyDescriptor(globalThis, name)
     Object.defineProperty(globalThis, name, { configurable: true, value })
   }
+  // Keep the fake clock focused on polling. Origin locking has its own test.
+  Object.defineProperty(window.navigator, "locks", {
+    value: { request: (_key: string, load: () => Promise<unknown>) => load() },
+  })
   window.matchMedia = () => ({ matches: true })
   const root = createRoot(document.querySelector("main")!)
   t.after(async () => {
@@ -116,21 +125,35 @@ test("background, offline, Stop waiting and expiry keep the original download", 
     })
   }
   await visibility(true)
-  await tick(10000)
+  // Returning after the automatic 60s budget gets exactly one status check.
+  await tick(backgroundMs)
   assert.equal(checks, 1)
   await visibility(false)
   await tick(1)
   assert.equal(checks, 2)
+  if (backgroundMs > 60000) {
+    await tick(10000)
+    assert.equal(checks, 2)
+    // A restored task gets the same one-off check even after a refresh.
+    await act(async () => model.job.show(task!))
+    await tick(3001)
+    assert.equal(checks, 3)
+    await tick(10000)
+    assert.equal(checks, 3)
+  }
+  const beforePause = checks
   await act(async () => model.job.pause())
+  await visibility(true)
+  await visibility(false)
   await tick(20000)
-  assert.equal(checks, 2)
+  assert.equal(checks, beforePause)
   assert.equal(model.job.stopped, true)
   await act(async () => {
     await model.job.checkAgain()
   })
-  assert.equal(checks, 3)
+  assert.equal(checks, beforePause + 1)
   assert.equal(model.job.task?.downloadId, task?.downloadId)
   await tick(600000)
   assert.equal(model.job.expired, true)
   assert.equal(creates, 1)
-})
+}

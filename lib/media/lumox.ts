@@ -83,6 +83,21 @@ export function normalizeMedia(value: unknown, expectedId: string): Media {
   }
 }
 
+// The gateway reports what the account paid, including VIP discounts. Reject
+// malformed amounts (notably blank strings) so they cannot release a reservation.
+function billedCredits(header: string | null, body: unknown) {
+  const valid = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+  const gatewayCost = header !== null && /^\d+$/.test(header) ? Number(header) : undefined
+  const reported = valid(body) ? body : undefined
+  if (!valid(gatewayCost)) return { credits_cost: reported }
+  if (reported !== undefined && reported !== gatewayCost) {
+    console.warn("[media] billing mismatch", { gatewayCost, reported })
+    return { credits_cost: gatewayCost, reported }
+  }
+  return { credits_cost: gatewayCost }
+}
+
 // No automatic POST retries. A dropped response may already represent a charged creation.
 async function call(path: string, body?: object): Promise<unknown> {
   const token = process.env.LUMOX_API_KEY?.trim()
@@ -105,14 +120,15 @@ async function call(path: string, body?: object): Promise<unknown> {
     }
     if (body) {
       const balance = response.headers.get("x-lumox-balance")
-      const cost = response.headers.get("x-lumox-cost") ?? result.data.credits_cost
+      const billing = billedCredits(response.headers.get("x-lumox-cost"), result.data.credits_cost)
       console.info("[media] creation accepted", {
-        cost,
+        cost: billing.credits_cost,
         requestId: response.headers.get("x-lumox-request-id"),
       })
       if (balance !== null && Number(balance) < Number(process.env.LUMOX_LOW_BALANCE ?? 100)) {
         console.warn("[media] Lumox balance below warning threshold")
       }
+      return { ...result.data, ...billing }
     }
     return result.data
   } catch (error: unknown) {
@@ -147,10 +163,10 @@ const created = z.object({
   video_id: mediaId,
   quality_id: id,
   type: z.enum(["short", "video", "audio"]),
-  file: fileUrl,
-  mime: z.string(),
-  credits_cost: z.number(),
-  size: z.number().nullish(),
+  credits_cost: z.number().optional(),
+  reported: z.number().optional(),
+  file: z.unknown(),
+  mime: z.unknown(),
 })
 
 export type Selection = {
@@ -162,7 +178,11 @@ export type Selection = {
 
 // A partially populated response may still provide proof of the record's ownership.
 export class IncompleteRecord extends MediaError {
-  constructor(readonly recordId: string) {
+  constructor(
+    readonly recordId: string,
+    readonly cost?: number,
+    readonly reported?: number
+  ) {
     super("unknown", 502)
   }
 }
@@ -179,29 +199,32 @@ export async function createFile(choice: Selection) {
     quality_id: choice.format.id,
   })
   const result = created.safeParse(data)
-  if (!result.success) {
-    const partial = created
-      .pick({ record_id: true, video_id: true, quality_id: true, type: true })
-      .safeParse(data)
-    if (
-      partial.success &&
-      partial.data.video_id === choice.videoId &&
-      partial.data.quality_id === choice.format.id &&
-      partial.data.type === choice.type
-    ) {
-      throw new IncompleteRecord(partial.data.record_id)
-    }
-    throw new MediaError("unknown", 502)
-  }
+  if (!result.success) throw new MediaError("unknown", 502)
   const file = result.data
   if (
     file.video_id !== choice.videoId ||
     file.quality_id !== choice.format.id ||
-    file.type !== choice.type ||
-    !matchesFormat(file.mime, choice.format)
-  )
+    file.type !== choice.type
+  ) {
     throw new MediaError("unknown", 502)
-  return { recordId: file.record_id, url: file.file, cost: file.credits_cost }
+  }
+  // Ownership and delivery are separate. An unusable file still has a paid
+  // record, which is the only safe way to recover it on a shared account.
+  const url = fileUrl.safeParse(file.file)
+  if (
+    !url.success ||
+    typeof file.mime !== "string" ||
+    !matchesFormat(file.mime, choice.format) ||
+    file.credits_cost === undefined
+  ) {
+    throw new IncompleteRecord(file.record_id, file.credits_cost, file.reported)
+  }
+  return {
+    recordId: file.record_id,
+    url: url.data,
+    cost: file.credits_cost,
+    ...(file.reported === undefined ? {} : { reported: file.reported }),
+  }
 }
 
 export async function probe(record: string) {
