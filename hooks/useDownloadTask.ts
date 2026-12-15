@@ -12,7 +12,10 @@ import {
 } from "@/lib/media/task"
 import { errorCode, request, savedTask, retryDelay } from "@/components/downloader/shared"
 
-export function useDownloadTask(key: string, beginQuotaRead: () => (q: Quota) => void) {
+export function useDownloadTask(
+  key: string,
+  beginQuotaRead: () => (q: Quota, status: TaskView["status"]) => void
+) {
   const [task, setTask] = useState<TaskView>()
   const [file, setFile] = useState("")
   const [paused, setPaused] = useState(false)
@@ -112,7 +115,7 @@ export function useDownloadTask(key: string, beginQuotaRead: () => (q: Quota) =>
           savedTask(key, next.downloadId)
           if (savedTask(pauseKey) === id) savedTask(pauseKey, next.downloadId)
         }
-        onQuota(response.quota)
+        onQuota(response.quota, response.task.status)
         setNow(Date.now())
         setTask(next)
         setFailure(next.error)
@@ -242,7 +245,7 @@ export function useDownloadTask(key: string, beginQuotaRead: () => (q: Quota) =>
       }
       // A user may have stopped waiting while the creation POST was still in flight.
       show(response.task, "response")
-      onQuota(response.quota)
+      onQuota(response.quota, response.task.status)
     } catch (error: unknown) {
       const code = errorCode(error, "create")
       if (active.current !== requestId) return

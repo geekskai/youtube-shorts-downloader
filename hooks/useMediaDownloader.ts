@@ -68,14 +68,42 @@ export function useMediaDownloader(entry: Entry) {
         : previous
     )
   }, [])
+  const refresh = useCallback(
+    async (signal?: AbortSignal) => {
+      const version = ++quotaVersion.current
+      try {
+        const snapshot = await loadQuota(signal)
+        if (version !== quotaVersion.current) return
+        updateTaskQuota(snapshot.quota)
+        setKnown(snapshot.tasks)
+      } catch (error: unknown) {
+        if (version !== quotaVersion.current || signal?.aborted) {
+          errorCode(error, "quota")
+          return
+        }
+        // A stale balance or a previous identity must not authorize a new task.
+        setQuota(undefined)
+        setKnown([])
+        throw error
+      }
+    },
+    [updateTaskQuota]
+  )
+
   // Order reads when issued, not when they return. A late status/creation
   // response may advance its own task but must not restore an older balance.
   const beginQuotaRead = useCallback(() => {
     const version = ++quotaVersion.current
-    return (value: Quota) => {
-      if (version === quotaVersion.current) updateTaskQuota(value)
+    return (value: Quota, status: TaskView["status"]) => {
+      if (version === quotaVersion.current) {
+        updateTaskQuota(value)
+      } else if (status === "failed" || status === "ready" || status === "expired") {
+        // A newer GET may have read the hold while this probe was still in flight.
+        // Terminal tasks stop polling, so read once more after their commit.
+        void refresh().catch((error: unknown) => setFailure(errorCode(error, "quota")))
+      }
     }
-  }, [updateTaskQuota])
+  }, [refresh, updateTaskQuota])
   const job = useDownloadTask(storageKey, beginQuotaRead)
   const { show, clear } = job
 
@@ -98,28 +126,6 @@ export function useMediaDownloader(entry: Entry) {
     setRestoreFailure(undefined)
     clear()
   }
-
-  const refresh = useCallback(
-    async (signal?: AbortSignal) => {
-      const version = ++quotaVersion.current
-      try {
-        const snapshot = await loadQuota(signal)
-        if (version !== quotaVersion.current) return
-        updateTaskQuota(snapshot.quota)
-        setKnown(snapshot.tasks)
-      } catch (error: unknown) {
-        if (version !== quotaVersion.current || signal?.aborted) {
-          errorCode(error, "quota")
-          return
-        }
-        // A stale balance or a previous identity must not authorize a new task.
-        setQuota(undefined)
-        setKnown([])
-        throw error
-      }
-    },
-    [updateTaskQuota]
-  )
 
   async function parse(value: string, hasQuota = false) {
     if (Date.now() < lockedUntil) return
@@ -235,6 +241,12 @@ export function useMediaDownloader(entry: Entry) {
   function retryRead() {
     setFailure(undefined)
     setRestoreFailure(undefined)
+    // Restart the interrupted parse with its own deadline. A restore must
+    // keep the saved ID, and a selected format only needs a fresh allowance.
+    if (!media && !restoreFailure && url && canonicalUrl(url)) {
+      void parse(url)
+      return
+    }
     if (media || (url && !restoreFailure)) {
       void refresh().catch((error: unknown) => setFailure(errorCode(error, "quota")))
       return
