@@ -1,4 +1,5 @@
-import Mp3Downloader from "@/app/[locale]/youtube-to-mp3/Mp3Downloader"
+import { FaqSchema } from "@/components/downloader/faq"
+import MediaDownloader from "@/components/downloader/MediaDownloader"
 import { MP3_FAQ_ITEMS, MP3_LAST_MODIFIED } from "@/app/[locale]/youtube-to-mp3/mp3-faq"
 import { useTranslations } from "next-intl"
 import Link from "next/link"
@@ -94,48 +95,46 @@ export default function Mp3Main() {
               <p className={`mx-auto mt-3 max-w-2xl md:mt-4 lg:max-w-6xl ${TYPE.sectionIntro}`}>
                 {t("hero_subtitle")}
               </p>
-
-              <aside
-                className="fact-chunk mx-auto mt-4 w-full max-w-7xl rounded-2xl border border-amber-500/20 bg-amber-500/5 p-4 text-left md:mt-5 md:max-w-none md:p-5 lg:mx-0"
-                aria-label="Quick answer"
-              >
-                <p className={TYPE.body}>
-                  <strong className="font-semibold text-amber-200">
-                    {t("quick_answer_label")}
-                  </strong>{" "}
-                  {t("quick_answer_text")}
-                </p>
-                <ul className={`mt-3 space-y-2.5 md:space-y-2 ${TYPE.bodyMuted}`}>
-                  <li>
-                    <strong className="font-semibold text-slate-200">
-                      {t("quick_answer_best_for_label")}
-                    </strong>{" "}
-                    {t("quick_answer_best_for")}
-                  </li>
-                  <li>
-                    <strong className="font-semibold text-slate-200">
-                      {t("quick_answer_cost_label")}
-                    </strong>{" "}
-                    {t("quick_answer_cost")}
-                  </li>
-                  <li>
-                    <strong className="font-semibold text-slate-200">
-                      {t("quick_answer_benefit_label")}
-                    </strong>{" "}
-                    {t("quick_answer_benefit")}
-                  </li>
-                </ul>
-                <p className={`mt-3 md:mt-4 ${TYPE.meta}`}>
-                  <time dateTime={MP3_LAST_MODIFIED}>
-                    {t("content_updated")}: {MP3_LAST_MODIFIED}
-                  </time>
-                </p>
-              </aside>
             </header>
 
             <div className="mt-6 w-full min-w-0 md:mt-0">
-              <Mp3Downloader variant="hero" autoFocus />
+              <MediaDownloader entry="mp3" />
             </div>
+
+            <aside
+              className="fact-chunk mx-auto mt-4 w-full max-w-7xl rounded-2xl border border-amber-500/20 bg-amber-500/5 p-4 text-left md:mt-5 md:max-w-none md:p-5 lg:mx-0"
+              aria-label="Quick answer"
+            >
+              <p className={TYPE.body}>
+                <strong className="font-semibold text-amber-200">{t("quick_answer_label")}</strong>{" "}
+                {t("quick_answer_text")}
+              </p>
+              <ul className={`mt-3 space-y-2.5 md:space-y-2 ${TYPE.bodyMuted}`}>
+                <li>
+                  <strong className="font-semibold text-slate-200">
+                    {t("quick_answer_best_for_label")}
+                  </strong>{" "}
+                  {t("quick_answer_best_for")}
+                </li>
+                <li>
+                  <strong className="font-semibold text-slate-200">
+                    {t("quick_answer_cost_label")}
+                  </strong>{" "}
+                  {t("quick_answer_cost")}
+                </li>
+                <li>
+                  <strong className="font-semibold text-slate-200">
+                    {t("quick_answer_benefit_label")}
+                  </strong>{" "}
+                  {t("quick_answer_benefit")}
+                </li>
+              </ul>
+              <p className={`mt-3 md:mt-4 ${TYPE.meta}`}>
+                <time dateTime={MP3_LAST_MODIFIED}>
+                  {t("content_updated")}: {MP3_LAST_MODIFIED}
+                </time>
+              </p>
+            </aside>
           </div>
 
           <p className={`mx-auto mt-6 max-w-xl text-center ${TYPE.meta}`}>
@@ -221,6 +220,7 @@ export default function Mp3Main() {
         </div>
       </section>
 
+      <FaqSchema items={MP3_FAQ_ITEMS} />
       <section id="faq" aria-labelledby="faq-title" className="bg-slate-950">
         <div className={`${SECTION} ${SECTION_PY}`}>
           <h2 id="faq-title" className={`${sectionHeaderStack} ${TYPE.h2}`}>

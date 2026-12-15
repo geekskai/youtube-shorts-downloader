@@ -1,4 +1,5 @@
-import AudioDownloader from "@/app/[locale]/youtube-audio-downloader/AudioDownloader"
+import { FaqSchema } from "@/components/downloader/faq"
+import MediaDownloader from "@/components/downloader/MediaDownloader"
 import {
   AUDIO_FAQ_ITEMS,
   AUDIO_LAST_MODIFIED,
@@ -94,48 +95,48 @@ export default function AudioMain() {
               >
                 {t("hero_title")}
               </h1>
-
-              <aside
-                className="fact-chunk mx-auto mt-4 w-full max-w-6xl rounded-2xl border border-emerald-500/20 bg-emerald-500/5 p-4 text-left md:mt-5 md:max-w-none md:p-5 lg:mx-0"
-                aria-label="Quick answer"
-              >
-                <p className={TYPE.body}>
-                  <strong className="font-semibold text-emerald-200">
-                    {t("quick_answer_label")}
-                  </strong>{" "}
-                  {t("quick_answer_text")}
-                </p>
-                <ul className={`mt-3 space-y-2.5 md:space-y-2 ${TYPE.bodyMuted}`}>
-                  <li>
-                    <strong className="font-semibold text-slate-200">
-                      {t("quick_answer_best_for_label")}
-                    </strong>{" "}
-                    {t("quick_answer_best_for")}
-                  </li>
-                  <li>
-                    <strong className="font-semibold text-slate-200">
-                      {t("quick_answer_cost_label")}
-                    </strong>{" "}
-                    {t("quick_answer_cost")}
-                  </li>
-                  <li>
-                    <strong className="font-semibold text-slate-200">
-                      {t("quick_answer_benefit_label")}
-                    </strong>{" "}
-                    {t("quick_answer_benefit")}
-                  </li>
-                </ul>
-                <p className={`mt-3 md:mt-4 ${TYPE.meta}`}>
-                  <time dateTime={AUDIO_LAST_MODIFIED}>
-                    {t("content_updated")}: {AUDIO_LAST_MODIFIED}
-                  </time>
-                </p>
-              </aside>
             </header>
 
             <div className="mt-6 w-full min-w-0 md:mt-0">
-              <AudioDownloader variant="hero" autoFocus />
+              <MediaDownloader entry="audio" />
             </div>
+
+            <aside
+              className="fact-chunk mx-auto mt-4 w-full max-w-6xl rounded-2xl border border-emerald-500/20 bg-emerald-500/5 p-4 text-left md:mt-5 md:max-w-none md:p-5 lg:mx-0"
+              aria-label="Quick answer"
+            >
+              <p className={TYPE.body}>
+                <strong className="font-semibold text-emerald-200">
+                  {t("quick_answer_label")}
+                </strong>{" "}
+                {t("quick_answer_text")}
+              </p>
+              <ul className={`mt-3 space-y-2.5 md:space-y-2 ${TYPE.bodyMuted}`}>
+                <li>
+                  <strong className="font-semibold text-slate-200">
+                    {t("quick_answer_best_for_label")}
+                  </strong>{" "}
+                  {t("quick_answer_best_for")}
+                </li>
+                <li>
+                  <strong className="font-semibold text-slate-200">
+                    {t("quick_answer_cost_label")}
+                  </strong>{" "}
+                  {t("quick_answer_cost")}
+                </li>
+                <li>
+                  <strong className="font-semibold text-slate-200">
+                    {t("quick_answer_benefit_label")}
+                  </strong>{" "}
+                  {t("quick_answer_benefit")}
+                </li>
+              </ul>
+              <p className={`mt-3 md:mt-4 ${TYPE.meta}`}>
+                <time dateTime={AUDIO_LAST_MODIFIED}>
+                  {t("content_updated")}: {AUDIO_LAST_MODIFIED}
+                </time>
+              </p>
+            </aside>
           </div>
 
           <p className={`mx-auto mt-6 max-w-6xl text-center ${TYPE.meta}`}>
@@ -225,6 +226,7 @@ export default function AudioMain() {
         </div>
       </section>
 
+      <FaqSchema items={AUDIO_FAQ_ITEMS} />
       <section id="faq" aria-labelledby="faq-title" className="bg-slate-950">
         <div className={`${SECTION} ${SECTION_PY}`}>
           <h2 id="faq-title" className={`${sectionHeaderStack} ${TYPE.h2}`}>

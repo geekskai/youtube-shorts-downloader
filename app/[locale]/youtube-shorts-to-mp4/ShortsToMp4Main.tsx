@@ -1,4 +1,5 @@
-import ShortsDownloader from "@/app/[locale]/ShortsDownloader"
+import { FaqSchema } from "@/components/downloader/faq"
+import MediaDownloader from "@/components/downloader/MediaDownloader"
 import {
   SHORTS_TO_MP4_FAQ_ITEMS,
   SHORTS_TO_MP4_LAST_MODIFIED,
@@ -127,48 +128,46 @@ export default function ShortsToMp4Main() {
               <p className={`mx-auto mt-3 max-w-2xl md:mt-4 lg:max-w-6xl ${TYPE.sectionIntro}`}>
                 {t("hero_subtitle")}
               </p>
-
-              <section
-                className="fact-chunk mx-auto mt-4 w-full max-w-lg rounded-2xl border border-violet-500/20 bg-violet-500/5 p-4 text-left md:mt-5 md:max-w-none md:p-5"
-                aria-label="Quick answer"
-              >
-                <p className={TYPE.body}>
-                  <strong className="font-semibold text-violet-200">
-                    {t("quick_answer_label")}
-                  </strong>{" "}
-                  {t("quick_answer_text")}
-                </p>
-                <ul className={`mt-3 space-y-2.5 md:space-y-2 ${TYPE.bodyMuted}`}>
-                  <li>
-                    <strong className="font-semibold text-slate-200">
-                      {t("quick_answer_best_for_label")}
-                    </strong>{" "}
-                    {t("quick_answer_best_for")}
-                  </li>
-                  <li>
-                    <strong className="font-semibold text-slate-200">
-                      {t("quick_answer_cost_label")}
-                    </strong>{" "}
-                    {t("quick_answer_cost")}
-                  </li>
-                  <li>
-                    <strong className="font-semibold text-slate-200">
-                      {t("quick_answer_benefit_label")}
-                    </strong>{" "}
-                    {t("quick_answer_benefit")}
-                  </li>
-                </ul>
-                <p className={`mt-3 md:mt-4 ${TYPE.meta}`}>
-                  <time dateTime={SHORTS_TO_MP4_LAST_MODIFIED}>
-                    {t("content_updated")}: {SHORTS_TO_MP4_LAST_MODIFIED}
-                  </time>
-                </p>
-              </section>
             </header>
 
             <div className="w-full min-w-0 lg:col-span-7">
-              <ShortsDownloader variant="hero" autoFocus />
+              <MediaDownloader entry="mp4" />
             </div>
+
+            <section
+              className="fact-chunk mx-auto mt-4 w-full max-w-lg rounded-2xl border border-violet-500/20 bg-violet-500/5 p-4 text-left md:mt-5 md:max-w-none md:p-5"
+              aria-label="Quick answer"
+            >
+              <p className={TYPE.body}>
+                <strong className="font-semibold text-violet-200">{t("quick_answer_label")}</strong>{" "}
+                {t("quick_answer_text")}
+              </p>
+              <ul className={`mt-3 space-y-2.5 md:space-y-2 ${TYPE.bodyMuted}`}>
+                <li>
+                  <strong className="font-semibold text-slate-200">
+                    {t("quick_answer_best_for_label")}
+                  </strong>{" "}
+                  {t("quick_answer_best_for")}
+                </li>
+                <li>
+                  <strong className="font-semibold text-slate-200">
+                    {t("quick_answer_cost_label")}
+                  </strong>{" "}
+                  {t("quick_answer_cost")}
+                </li>
+                <li>
+                  <strong className="font-semibold text-slate-200">
+                    {t("quick_answer_benefit_label")}
+                  </strong>{" "}
+                  {t("quick_answer_benefit")}
+                </li>
+              </ul>
+              <p className={`mt-3 md:mt-4 ${TYPE.meta}`}>
+                <time dateTime={SHORTS_TO_MP4_LAST_MODIFIED}>
+                  {t("content_updated")}: {SHORTS_TO_MP4_LAST_MODIFIED}
+                </time>
+              </p>
+            </section>
           </div>
         </div>
       </section>
@@ -291,9 +290,7 @@ export default function ShortsToMp4Main() {
                 href={href}
                 className="group rounded-2xl border border-white/10 bg-slate-900/45 p-4 transition hover:border-violet-500/40 hover:bg-violet-500/5 md:p-5"
               >
-                <h3 className={`${TYPE.stepTitle} group-hover:text-violet-200`}>
-                  {t(titleKey)} →
-                </h3>
+                <h3 className={`${TYPE.stepTitle} group-hover:text-violet-200`}>{t(titleKey)} →</h3>
                 <p className={`mt-2 ${TYPE.stepBody}`}>{t(descKey)}</p>
               </Link>
             ))}
@@ -301,6 +298,7 @@ export default function ShortsToMp4Main() {
         </div>
       </section>
 
+      <FaqSchema items={SHORTS_TO_MP4_FAQ_ITEMS} />
       <section id="faq" aria-labelledby="faq-title" className="bg-slate-950">
         <div className={`${SECTION} ${SECTION_PY}`}>
           <SectionHeader

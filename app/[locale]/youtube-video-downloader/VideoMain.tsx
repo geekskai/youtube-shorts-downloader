@@ -1,4 +1,5 @@
-import VideoDownloader from "@/app/[locale]/youtube-video-downloader/VideoDownloader"
+import { FaqSchema } from "@/components/downloader/faq"
+import MediaDownloader from "@/components/downloader/MediaDownloader"
 import {
   VIDEO_FAQ_ITEMS,
   VIDEO_LAST_MODIFIED,
@@ -97,46 +98,46 @@ export default function VideoMain() {
               <p className={`mx-auto mt-3 max-w-2xl md:mt-4 lg:max-w-6xl ${TYPE.sectionIntro}`}>
                 {t("hero_subtitle")}
               </p>
-
-              <aside
-                className="fact-chunk mx-auto mt-4 w-full max-w-6xl rounded-2xl border border-cyan-500/20 bg-cyan-500/5 p-4 text-left md:mt-5 md:max-w-none md:p-5 lg:mx-0"
-                aria-label="Quick answer"
-              >
-                <p className={TYPE.body}>
-                  <strong className="font-semibold text-cyan-200">{t("quick_answer_label")}</strong>{" "}
-                  {t("quick_answer_text")}
-                </p>
-                <ul className={`mt-3 space-y-2.5 md:space-y-2 ${TYPE.bodyMuted}`}>
-                  <li>
-                    <strong className="font-semibold text-slate-200">
-                      {t("quick_answer_best_for_label")}
-                    </strong>{" "}
-                    {t("quick_answer_best_for")}
-                  </li>
-                  <li>
-                    <strong className="font-semibold text-slate-200">
-                      {t("quick_answer_cost_label")}
-                    </strong>{" "}
-                    {t("quick_answer_cost")}
-                  </li>
-                  <li>
-                    <strong className="font-semibold text-slate-200">
-                      {t("quick_answer_benefit_label")}
-                    </strong>{" "}
-                    {t("quick_answer_benefit")}
-                  </li>
-                </ul>
-                <p className={`mt-3 md:mt-4 ${TYPE.meta}`}>
-                  <time dateTime={VIDEO_LAST_MODIFIED}>
-                    {t("content_updated")}: {VIDEO_LAST_MODIFIED}
-                  </time>
-                </p>
-              </aside>
             </header>
 
             <div className="mt-6 w-full min-w-0 md:mt-0">
-              <VideoDownloader variant="hero" autoFocus />
+              <MediaDownloader entry="video" />
             </div>
+
+            <aside
+              className="fact-chunk mx-auto mt-4 w-full max-w-6xl rounded-2xl border border-cyan-500/20 bg-cyan-500/5 p-4 text-left md:mt-5 md:max-w-none md:p-5 lg:mx-0"
+              aria-label="Quick answer"
+            >
+              <p className={TYPE.body}>
+                <strong className="font-semibold text-cyan-200">{t("quick_answer_label")}</strong>{" "}
+                {t("quick_answer_text")}
+              </p>
+              <ul className={`mt-3 space-y-2.5 md:space-y-2 ${TYPE.bodyMuted}`}>
+                <li>
+                  <strong className="font-semibold text-slate-200">
+                    {t("quick_answer_best_for_label")}
+                  </strong>{" "}
+                  {t("quick_answer_best_for")}
+                </li>
+                <li>
+                  <strong className="font-semibold text-slate-200">
+                    {t("quick_answer_cost_label")}
+                  </strong>{" "}
+                  {t("quick_answer_cost")}
+                </li>
+                <li>
+                  <strong className="font-semibold text-slate-200">
+                    {t("quick_answer_benefit_label")}
+                  </strong>{" "}
+                  {t("quick_answer_benefit")}
+                </li>
+              </ul>
+              <p className={`mt-3 md:mt-4 ${TYPE.meta}`}>
+                <time dateTime={VIDEO_LAST_MODIFIED}>
+                  {t("content_updated")}: {VIDEO_LAST_MODIFIED}
+                </time>
+              </p>
+            </aside>
           </div>
 
           <p className={`mx-auto mt-6 max-w-xl text-center ${TYPE.meta}`}>
@@ -271,6 +272,7 @@ export default function VideoMain() {
         </div>
       </section>
 
+      <FaqSchema items={VIDEO_FAQ_ITEMS} />
       <section id="faq" aria-labelledby="faq-title" className="bg-slate-950">
         <div className={`${SECTION} ${SECTION_PY}`}>
           <h2 id="faq-title" className={`${sectionHeaderStack} ${TYPE.h2}`}>

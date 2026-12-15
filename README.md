@@ -59,6 +59,29 @@ yarn dev
 
 Open [http://localhost:3000](http://localhost:3000) (exact port may vary).
 
+### Downloader configuration
+
+The six download pages require a Node.js server and a shared Redis ledger. Set these server-only variables in `.env.local` for development or in the deployment environment. Use separate credentials and storage for test and production.
+
+| Variable | Purpose |
+| --- | --- |
+| `LUMOX_API_KEY` | Access token for the [Lumox YouTube Downloader API](https://www.lumoxtools.com/api-docs). |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | HTTPS REST endpoint and read/write token with Lua scripting support. |
+| `MEDIA_COOKIE_SECRET` | Random signing secret of at least 32 characters, shared by all instances. Rotation resets anonymous identities. |
+| `LUMOX_DAILY_CREDITS` | Daily provider credit budget. New tasks require 10 available credits, the documented creation price. The service reconciles discounts using the actual reported cost. A missing value or a value below 10 disables new tasks. |
+| `LUMOX_LOW_BALANCE` | Optional warning threshold in credits. Defaults to 100. |
+
+Keep these values out of browser bundles and logs. Each signed browser identity gets three downloads per UTC day across all formats. A pending request holds one slot until readiness, confirmed failure or expiry. Clearing cookies changes the identity. The shared credit ceiling limits total spend even when identities change.
+
+If a creation request times out, check the original task and the provider's records before retrying. The service keeps the credit allocation when the outcome is unknown. Only a matching provider record ID can restore a file.
+
+Run the offline tests from the project root after installing dependencies.
+
+```bash
+node_modules/.bin/esbuild tests/*.test.ts --bundle --platform=node --packages=external --outdir=.next/media-tests --out-extension:.js=.cjs
+node --test .next/media-tests/*.test.cjs
+```
+
 ## Project layout (high level)
 
 - `app/[locale]/` — Pages, layouts, and tool routes.

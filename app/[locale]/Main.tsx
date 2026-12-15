@@ -1,5 +1,6 @@
+import { FaqSchema } from "@/components/downloader/faq"
 import ListLayout from "@/layouts/ListLayout"
-import ShortsDownloader from "@/app/[locale]/ShortsDownloader"
+import MediaDownloader from "@/components/downloader/MediaDownloader"
 import { HOME_FAQ_ITEMS, HOME_LAST_MODIFIED } from "@/app/[locale]/home-faq"
 import { useTranslations } from "next-intl"
 import Link from "next/link"
@@ -153,48 +154,48 @@ export default function Home({ posts = [] }) {
               <p className={`mx-auto mt-3 max-w-2xl md:mt-4 lg:max-w-6xl ${TYPE.sectionIntro}`}>
                 {t("hero_subtitle")}
               </p>
-
-              <section
-                className="fact-chunk mx-auto mt-4 w-full max-w-lg rounded-2xl border border-primary-500/20 bg-primary-500/5 p-4 text-left md:mt-5 md:max-w-none md:p-5"
-                aria-label="Quick answer"
-              >
-                <p className={TYPE.body}>
-                  <strong className="font-semibold text-primary-200">
-                    {t("quick_answer_label")}
-                  </strong>{" "}
-                  {t("quick_answer_text")}
-                </p>
-                <ul className={`mt-3 space-y-2.5 md:space-y-2 ${TYPE.bodyMuted}`}>
-                  <li>
-                    <strong className="font-semibold text-slate-200">
-                      {t("quick_answer_best_for_label")}
-                    </strong>{" "}
-                    {t("quick_answer_best_for")}
-                  </li>
-                  <li>
-                    <strong className="font-semibold text-slate-200">
-                      {t("quick_answer_cost_label")}
-                    </strong>{" "}
-                    {t("quick_answer_cost")}
-                  </li>
-                  <li>
-                    <strong className="font-semibold text-slate-200">
-                      {t("quick_answer_benefit_label")}
-                    </strong>{" "}
-                    {t("quick_answer_benefit")}
-                  </li>
-                </ul>
-                <p className={`mt-3 md:mt-4 ${TYPE.meta}`}>
-                  <time dateTime={HOME_LAST_MODIFIED}>
-                    {t("content_updated")}: {HOME_LAST_MODIFIED}
-                  </time>
-                </p>
-              </section>
             </header>
 
             <div className="w-full min-w-0 lg:col-span-7">
-              <ShortsDownloader variant="hero" autoFocus />
+              <MediaDownloader entry="home" />
             </div>
+
+            <section
+              className="fact-chunk mx-auto mt-4 w-full max-w-lg rounded-2xl border border-primary-500/20 bg-primary-500/5 p-4 text-left md:mt-5 md:max-w-none md:p-5"
+              aria-label="Quick answer"
+            >
+              <p className={TYPE.body}>
+                <strong className="font-semibold text-primary-200">
+                  {t("quick_answer_label")}
+                </strong>{" "}
+                {t("quick_answer_text")}
+              </p>
+              <ul className={`mt-3 space-y-2.5 md:space-y-2 ${TYPE.bodyMuted}`}>
+                <li>
+                  <strong className="font-semibold text-slate-200">
+                    {t("quick_answer_best_for_label")}
+                  </strong>{" "}
+                  {t("quick_answer_best_for")}
+                </li>
+                <li>
+                  <strong className="font-semibold text-slate-200">
+                    {t("quick_answer_cost_label")}
+                  </strong>{" "}
+                  {t("quick_answer_cost")}
+                </li>
+                <li>
+                  <strong className="font-semibold text-slate-200">
+                    {t("quick_answer_benefit_label")}
+                  </strong>{" "}
+                  {t("quick_answer_benefit")}
+                </li>
+              </ul>
+              <p className={`mt-3 md:mt-4 ${TYPE.meta}`}>
+                <time dateTime={HOME_LAST_MODIFIED}>
+                  {t("content_updated")}: {HOME_LAST_MODIFIED}
+                </time>
+              </p>
+            </section>
           </div>
         </div>
       </section>
@@ -332,6 +333,7 @@ export default function Home({ posts = [] }) {
       </section>
 
       {/* FAQ */}
+      <FaqSchema items={HOME_FAQ_ITEMS} />
       <section
         id="faq"
         aria-labelledby="faq-title"
