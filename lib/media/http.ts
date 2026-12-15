@@ -45,6 +45,17 @@ function json(data: unknown, status = 200) {
   })
 }
 
+// Log a fixed operation name only. A raw path or query can include a
+// private download handle or a signed URL even for rejected requests.
+function operationName(req: NextRequest) {
+  const path = req.nextUrl.pathname
+  if (path === "/api/media/parse") return "parse"
+  if (path === "/api/media/quota") return "quota"
+  if (path === "/api/media/downloads") return "create"
+  if (path.endsWith("/file")) return "file"
+  return req.nextUrl.searchParams.get("restore") === "1" ? "restore" : "status"
+}
+
 // Only the quota bootstrap may mint an identity. A missing cookie on POST must never
 // start a paid job that the same browser cannot subsequently reclaim.
 export async function api(
@@ -89,9 +100,13 @@ export async function api(
     }
     return response
   } catch (error: unknown) {
-    if (!(error instanceof MediaError))
-      console.error("[media] request failed", error instanceof Error ? error.name : "unknown")
     const reason = error instanceof MediaError ? error : new MediaError("service", 503)
+    const log = reason.status >= 500 ? console.error : console.warn
+    log("[media] request failed", {
+      operation: operationName(req),
+      code: reason.code,
+      status: reason.status,
+    })
     const response = json({ error: reason.code, retryAfterMs: reason.retryAfterMs }, reason.status)
     if (reason.retryAfterMs > 0)
       response.headers.set("Retry-After", String(Math.ceil(reason.retryAfterMs / 1000)))

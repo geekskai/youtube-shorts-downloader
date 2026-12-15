@@ -17,7 +17,9 @@ import {
   claimDispatch,
   releaseCreation,
   recordOutcome,
-  recordHistoryCost,
+  saveHistoryCost,
+  deliveryFailure,
+  retryWrite,
   flagUnverified,
   settlePending,
   readReceipt,
@@ -232,23 +234,6 @@ export async function startDownload(owner: string, input: CreateInput) {
   return persistCreation(owner, id, proof, url)
 }
 
-// Storage-only retries. Both receipt settlement and publication are idempotent.
-async function retryWrite<T>(stage: string, write: () => Promise<T>): Promise<T> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await write()
-    } catch (error: unknown) {
-      console.warn("[media] persistence failed", {
-        stage,
-        attempt,
-        reason: error instanceof Error ? error.name : "unknown",
-      })
-      if (attempt >= 3 || (error instanceof MediaError && error.code === "conflict")) throw error
-      await new Promise((resolve) => setTimeout(resolve, attempt * 50))
-    }
-  }
-}
-
 // A valid receipt can outlive the file and the browser. Leave the operation
 // pending after bounded retries; status checks and Cron use the same CAS.
 async function trySettlement(owner: string, id: string) {
@@ -316,7 +301,7 @@ async function reconcile(owner: string, t: Task): Promise<Update> {
   if (!item || ![1, 2].includes(item.status)) return update
   if (item.credits !== undefined) {
     try {
-      await recordHistoryCost(owner, t.id, t.recordId, item.credits)
+      await saveHistoryCost(owner, t.id, t.recordId, item.credits)
       await trySettlement(owner, t.id)
     } catch (error: unknown) {
       console.warn("[media] history accounting deferred", {
@@ -325,10 +310,9 @@ async function reconcile(owner: string, t: Task): Promise<Update> {
       })
     }
   }
-  if (item.status === 2) return { ...update, status: "failed", error: "retry", file: undefined }
-  if (item.mime && !matchesFormat(item.mime, t.choice.format)) {
-    console.warn("[media] unusable paid format", { recordId: t.recordId })
-    return { ...update, status: "failed", error: "invalid_format", file: undefined }
+  const failure = deliveryFailure(item, t.choice.format)
+  if (failure) {
+    return { ...update, status: "failed", error: failure, file: undefined }
   }
   if (!item.file_url || !validFile(item.file_url) || !item.mime) return update
   return { ...update, status: "preparing", file: item.file_url, error: undefined }
@@ -399,7 +383,8 @@ export async function checkTask(owner: string, id: string) {
   } catch (error: unknown) {
     const reason = error instanceof MediaError ? error : new MediaError("retry", 502)
     retry = reason.retryAfterMs || 3000
-    update = { error: reason.code }
+    // A throttled probe does not invalidate the completed history scan.
+    update = { ...update, error: reason.code }
     console.warn("[media] task check deferred", reason.code)
   }
   return atomic(owner, id, (account, now) => {

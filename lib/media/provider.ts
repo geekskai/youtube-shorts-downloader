@@ -1,7 +1,8 @@
-import { and, desc, eq, gt, lte, sql } from "drizzle-orm"
+import { and, desc, eq, gt, isNull, lte, sql } from "drizzle-orm"
 import { adjustments, budgets, operations, tasks } from "../db/schema"
 import { MediaError } from "./errors"
-import { findRecord } from "./lumox"
+import type { Format } from "./formats"
+import { findRecord, matchesFormat } from "./lumox"
 import { dbMillis, lock, rateLimit, storage } from "./store"
 
 export type ProviderReceipt = {
@@ -136,9 +137,77 @@ export async function recordOutcome(owner: string, id: string, receipt: Provider
   )
 }
 
+// Storage-only retries. Both receipt settlement and publication are idempotent.
+export async function retryWrite<T>(stage: string, write: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await write()
+    } catch (error: unknown) {
+      console.warn("[media] persistence failed", {
+        stage,
+        attempt,
+        reason: error instanceof Error ? error.name : "unknown",
+      })
+      if (attempt >= 3 || (error instanceof MediaError && error.code === "conflict")) throw error
+      await new Promise((resolve) => setTimeout(resolve, attempt * 50))
+    }
+  }
+}
+
+// Both paths have already matched the record, video, resource and quality.
+// A missing MIME is inconclusive. A known mismatch vetoes a positive probe.
+export function deliveryFailure(item: { status: number; mime?: string | null }, format: Format) {
+  if (item.status === 2) return "retry"
+  if (item.status === 1 && item.mime && !matchesFormat(item.mime, format)) {
+    return "invalid_format"
+  }
+}
+
+// Keep the first unresolved discrepancy until an operator closes the review.
+// A later observation of the booked amount must not erase the reason for it.
+function openDispute(row: typeof operations.$inferSelect) {
+  return row.review && row.historyCost !== null && row.historyCost !== (row.netCost ?? row.cost)
+}
+
+export async function saveHistoryCost(owner: string, id: string, recordId: string, cost: number) {
+  try {
+    await retryWrite("history evidence", () => recordHistoryCost(owner, id, recordId, cost))
+  } catch (error: unknown) {
+    if (!(error instanceof MediaError) || error.code !== "service") throw error
+    console.warn("[media] queue history recovery", { id, code: error.code })
+    // Preserve the observation even if the file is deleted. Never demote a
+    // settled operation or touch the budget when rescheduling an exact lookup.
+    const where = and(
+      key(owner, id),
+      eq(operations.recordId, recordId),
+      eq(operations.send, "accepted")
+    )
+    // Commit the retry independently. If writes to history_cost keep failing,
+    // the scanner must still find this receipt after task expiry.
+    await retryWrite("schedule history recovery", () =>
+      storage("queue history recovery", (db) =>
+        db.update(operations).set({ review: true, nextCheck: dbMillis }).where(where)
+      )
+    )
+    await storage("retain disputed amount", (db) =>
+      db
+        .update(operations)
+        .set({ historyCost: cost })
+        .where(
+          and(
+            where,
+            eq(operations.review, true),
+            sql`(${operations.historyCost} is null or ${operations.historyCost} = coalesce(${operations.netCost},${operations.cost}))`
+          )
+        )
+    )
+    throw error
+  }
+}
+
 // Only an exact record match can supply a missing cost. History cannot
 // overrule a verified charge or erase conflicting evidence from the POST.
-export async function recordHistoryCost(owner: string, id: string, recordId: string, cost: number) {
+async function recordHistoryCost(owner: string, id: string, recordId: string, cost: number) {
   if (!validCost(cost)) throw new MediaError("unknown", 502)
   await storage("history evidence", (db) =>
     db.transaction(async (tx) => {
@@ -148,7 +217,7 @@ export async function recordHistoryCost(owner: string, id: string, recordId: str
         throw new MediaError("conflict", 409)
       if (row.cost !== null) {
         // Repeated history must not reopen a review already closed by an operator.
-        if (row.historyCost === cost) return
+        if (row.historyCost === cost || openDispute(row)) return
         const mismatch = cost !== (row.netCost ?? row.cost)
         if (mismatch) console.warn("[media] history differs from booked cost", { id })
         await tx
@@ -164,9 +233,12 @@ export async function recordHistoryCost(owner: string, id: string, recordId: str
       await tx
         .update(operations)
         .set({
-          historyCost: cost,
+          historyCost: row.historyCost ?? cost,
           cost,
-          review: conflict || cost > row.reserved,
+          review:
+            conflict ||
+            cost > row.reserved ||
+            (row.historyCost !== null && row.historyCost !== cost),
           status: "settlement_pending",
           nextCheck: dbMillis,
         })
@@ -288,25 +360,34 @@ async function reconcileOne(row: typeof operations.$inferSelect, timeoutMs: numb
   const { owner, taskId, recordId } = row
   if (row.status === "settlement_pending") return settlePending(owner, taskId)
   if (row.send === "reserved") return releaseCreation(owner, taskId)
+  // A delivery check is independent of settlement. Its lease must never
+  // change a booked charge back into an outstanding reservation.
+  const settled = row.status === "settled"
   const [claimed] = await storage("claim reconciliation", async (db) =>
     db
       .update(operations)
-      .set({
-        review: true,
-        status: "reconciliation_required",
-        // Missing records remain in the human queue. Remind once per day
-        // without searching the shared history by video or dispatching again.
-        nextCheck: recordId ? sql`${dbMillis} + 900000` : sql`${dbMillis} + 86400000`,
-      })
+      .set(
+        settled
+          ? { nextCheck: sql`${dbMillis} + 300000` }
+          : {
+              review: true,
+              status: "reconciliation_required",
+              // Missing records remain in the human queue. Remind once per day
+              // without searching the shared history by video or dispatching again.
+              nextCheck: recordId ? sql`${dbMillis} + 300000` : sql`${dbMillis} + 86400000`,
+            }
+      )
       .where(
         and(
           key(owner, taskId),
           eq(operations.send, row.send),
           eq(operations.status, row.status),
-          lte(operations.nextCheck, dbMillis)
+          row.nextCheck === null
+            ? isNull(operations.nextCheck)
+            : lte(operations.nextCheck, dbMillis)
         )
       )
-      .returning({ id: operations.taskId })
+      .returning({ id: operations.taskId, lease: operations.nextCheck })
   )
   if (!claimed) return false
   if (!recordId) {
@@ -319,6 +400,31 @@ async function reconcileOne(row: typeof operations.$inferSelect, timeoutMs: numb
     row.historyPage,
     timeoutMs
   )
+  if (match && [1, 2].includes(match.status)) {
+    // Commit rejection under the same owner lock as confirmReady. A stale
+    // probe may return afterwards, but cannot publish a rejected file.
+    await storage("check delivery", (db) =>
+      db.transaction(async (tx) => {
+        await lock(tx, "owner:" + owner)
+        const live = and(
+          eq(tasks.owner, owner),
+          eq(tasks.taskId, taskId),
+          gt(tasks.expiresAt, dbMillis),
+          sql`${tasks.data}->>'status' in ('creating','preparing','reconciling')`
+        )
+        const [task] = await tx.select({ data: tasks.data }).from(tasks).where(live)
+        if (!task) return
+        const failure = deliveryFailure(match, task.data.choice.format)
+        if (!failure) return
+        await tx
+          .update(tasks)
+          .set({
+            data: { ...task.data, file: undefined, status: "failed", error: failure },
+          })
+          .where(live)
+      })
+    )
+  }
   if (nextPage !== row.historyPage) {
     await storage("advance history scan", (db) =>
       db
@@ -328,38 +434,40 @@ async function reconcileOne(row: typeof operations.$inferSelect, timeoutMs: numb
           and(
             key(owner, taskId),
             eq(operations.historyPage, row.historyPage),
-            eq(operations.status, "reconciliation_required")
+            eq(operations.status, settled ? "settled" : "reconciliation_required")
           )
         )
     )
   }
-  if (match?.status === 2) {
-    // The browser may already be closed. Release only an active user hold,
-    // leaving the operation and its fee evidence intact for reconciliation.
-    await storage("failed delivery", (db) =>
-      db.transaction(async (tx) => {
-        await lock(tx, "owner:" + owner)
-        await tx
-          .update(tasks)
-          .set({
-            data: sql`(${tasks.data} - 'file') || '{"status":"failed","error":"retry"}'::jsonb`,
-          })
+  if (settled) {
+    const fee = match && [1, 2].includes(match.status) ? match.credits : undefined
+    if (fee !== undefined) {
+      await saveHistoryCost(owner, taskId, recordId, fee)
+    }
+    // A deferred fee needs another scan even after cleanup. Ordinary live
+    // deliveries are selected independently on each scheduled run.
+    const lease = claimed.lease
+    if (lease !== null && (fee !== undefined || row.nextCheck === null || !row.review)) {
+      await storage("finish delivery scan", (db) =>
+        db
+          .update(operations)
+          .set({ nextCheck: null })
           .where(
             and(
-              eq(tasks.owner, owner),
-              eq(tasks.taskId, taskId),
-              gt(tasks.expiresAt, dbMillis),
-              sql`${tasks.data}->>'status' in ('creating','preparing','reconciling')`
+              key(owner, taskId),
+              eq(operations.status, "settled"),
+              eq(operations.nextCheck, lease)
             )
           )
-      })
-    )
+      )
+    }
+    return fee !== undefined
   }
   if (match?.credits == null || !validCost(match.credits) || ![1, 2].includes(match.status)) {
     console.warn("[media] cost still requires verification", { taskId })
     return false
   }
-  await recordHistoryCost(owner, taskId, recordId, match.credits)
+  await saveHistoryCost(owner, taskId, recordId, match.credits)
   return settlePending(owner, taskId)
 }
 
@@ -378,6 +486,31 @@ export async function reconcileDownloads() {
       )
       .limit(50)
   )
+  // After a browser closes, live holds still need a failure check. Start
+  // from short-lived tasks instead of scanning the entire settled ledger.
+  if (due.length < 50) {
+    const deliveries = await storage("list pending deliveries", (db) =>
+      db
+        .select({ operation: operations })
+        .from(tasks)
+        .innerJoin(
+          operations,
+          and(eq(tasks.owner, operations.owner), eq(tasks.taskId, operations.taskId))
+        )
+        .where(
+          and(
+            gt(tasks.expiresAt, dbMillis),
+            sql`${tasks.data}->>'status' in ('creating','preparing','reconciling')`,
+            sql`(${tasks.data}->>'requestedAt')::bigint <= ${dbMillis} - 30000`,
+            eq(operations.status, "settled"),
+            isNull(operations.nextCheck)
+          )
+        )
+        .orderBy(tasks.expiresAt)
+        .limit(50 - due.length)
+    )
+    due.push(...deliveries.map((item) => item.operation))
+  }
   let completed = 0,
     failed = 0,
     scanned = 0
