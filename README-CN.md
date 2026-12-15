@@ -61,6 +61,8 @@ yarn dev
 
 ## 下载服务与数据库
 
+[迭代总方案 V3.0](./ITERATION_PLAN_V3.0.md) 汇总了六入口下载需求、开发状态和待验收清单。
+
 六个入口共用 Neon PostgreSQL。当前游客每天共用 3 次免费机会，按 UTC 自然日重置。登录账户的 5 次额度从 Phase 2 开始启用。
 
 1. 使用 Node.js 22.9 或更高版本。在本地 `.env.local` 配置 Neon 连接池地址 `DATABASE_URL` 和同一分支的直连迁移地址 `DATABASE_URL_UNPOOLED`。应用和迁移使用独立权限，密钥只在服务端使用。
@@ -71,6 +73,10 @@ yarn dev
 6. 完整回归 `yarn test:media` 和 CI 必须运行 PostgreSQL 集成测试。传入本机测试库的 `MEDIA_TEST_PG_SOCKET` 和 `PGUSER`，缺少套接字时完整回归失败。测试创建独立临时数据库并拦截全部 Lumox 请求。只运行离线单元测试可用 `yarn test:media:unit`。
 
 详见[环境变量、上线切换、人工对账与测试说明](./README.md#downloader-configuration)。
+
+部署前按序执行至 [0003 迁移](./drizzle/0003_free_download_monitor.sql)。账户异常或余额为零时，新建暂停至少 5 分钟，原任务仍可查询和保存。可选服务端变量 `MEDIA_ALERT_WEBHOOK_URL` 指向 HTTPS 告警接收端，未配置时只写日志。
+
+每天 02:15 UTC 清理后汇总前一日数据。`yarn db:review --summary YYYY-MM-DD` 只读重算指定日期，不发送通知。额度比对仅覆盖当日和前一日，疑似重复收费需核对凭据后再调整。
 
 ## 目录结构（摘要）
 

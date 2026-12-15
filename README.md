@@ -61,6 +61,8 @@ Open [http://localhost:3000](http://localhost:3000) (exact port may vary).
 
 ### Downloader configuration
 
+The [V3.0 plan](./ITERATION_PLAN_V3.0.md) combines the six-entry download requirements, implementation status and remaining release checks.
+
 Use Node.js 22.9+ with native WebSocket support. All six tools share one Neon PostgreSQL ledger. Keep these variables server-side and use separate development, preview and production databases.
 
 | Variable | Purpose |
@@ -71,6 +73,7 @@ Use Node.js 22.9+ with native WebSocket support. All six tools share one Neon Po
 | `LUMOX_API_KEY` | Server token for the [Lumox downloader API](https://www.lumoxtools.com/api-docs). Never needed by tests. |
 | `LUMOX_DAILY_CREDITS` | Positive integer UTC-day budget. Missing, invalid or insufficient budget blocks new tasks. |
 | `LUMOX_MAX_CREATE_COST` | Worst-case cost per creation, defaults to 10. Do not lower it based on a temporary VIP discount. |
+| `MEDIA_ALERT_WEBHOOK_URL` | Optional server-only HTTPS receiver for pause and daily audit alerts. Structured logs remain available without it. |
 | `LUMOX_LOW_BALANCE` | Optional low-balance warning threshold, defaults to 100. |
 | `DOWNLOAD_CREATION_ENABLED` | Set to `false` to block new creations while keeping reads, recovery and settlement available. |
 | `CRON_SECRET` | Random secret for scheduled cleanup and reconciliation. Both routes reject missing or incorrect bearer tokens. |
@@ -85,6 +88,9 @@ Use Node.js 22.9+ with native WebSocket support. All six tools share one Neon Po
 Each signed browser gets three free files per UTC day across all formats. Registration and its five-file allowance are a later phase. A pending task holds one slot until readiness, confirmed failure or link expiry. A task can transition to ready only once. A fresh request ID for the same active selection is an alias. Replays of expired IDs cannot create files. Clearing cookies changes the anonymous identity.
 
 ### Recovery and cost review
+
+- Apply migrations in order through [0003](./drizzle/0003_free_download_monitor.sql) before deploying. Account-wide errors or a zero balance pause new downloads for at least five minutes. Existing tasks remain accessible.
+- Daily cleanup reports the previous UTC day. Run `yarn db:review --summary YYYY-MM-DD` for a read-only report without notifications. Check repeated charges against receipts before adjusting costs. Quota comparisons are available only for today and yesterday.
 
 - A create transaction reserves both budgets. An independent conditional update grants one send right. Never retry a billable POST after a timeout. A missing database blocks dispatch. If the response is lost, check the original ID and its receipt.
 - [Vercel schedules](./vercel.json) invoke `GET /api/cron/download-reconcile` every 5 minutes and `GET /api/cron/cleanup` daily at 02:15 UTC with `Authorization: Bearer <CRON_SECRET>`. Verify [schedule limits](https://vercel.com/docs/schedules/cron-jobs/usage-and-pricing) before rollout. A daily-only plan needs an external 5-minute scheduler and removal of that entry from Vercel cron configuration.
