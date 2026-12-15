@@ -1,262 +1,1132 @@
-import { test, type TestContext } from "node:test"
+import { describe, test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
-import { startDownload, checkTask, getFile, readQuota } from "../lib/media/tasks"
-import { readAccount, saveParse, settleBudget, reserveBudget } from "../lib/media/store"
+import { startDownload, checkTask, getFile, readQuota, restore } from "../lib/media/tasks"
+import { readAccount, saveParse, rateLimit, readParse } from "../lib/media/store"
+import {
+  recordOutcome,
+  readReceipt,
+  reconcileDownloads,
+  applyConfirmedCost,
+  claimDispatch,
+} from "../lib/media/provider"
+import { GET as scan } from "../app/api/cron/download-reconcile/route"
 import { normalizeMedia } from "../lib/media/lumox"
 
-const videoId = "abcdefghijk"
-const media = {
-  ...normalizeMedia(
-    {
-      video_id: videoId,
-      is_live: false,
-      kind: "video",
-      videos: [{ id: "18", quality: "360p", mime: "video/mp4" }],
-    },
-    videoId
-  ),
-  parseId: randomUUID(),
-}
+import { sql } from "drizzle-orm"
+import { Client } from "@neondatabase/serverless"
+import { getDb } from "../lib/db/client"
+import {
+  adjustments,
+  budgets,
+  operations,
+  usage,
+  requests,
+  parses,
+  tasks,
+  rateEvents,
+} from "../lib/db/schema"
+import { GET as cleanup } from "../app/api/cron/cleanup/route"
+import { resolveUnsettled, listCostReviews } from "../lib/media/review"
+import { localPostgres } from "./postgres"
 
-// Intercept every fetch, including Redis. These acceptance tests never send a
-// paid request. The mock models CAS, NX and a reply lost after a successful write.
-async function fixture(t: TestContext) {
-  const owner = randomUUID()
-  const input = {
-    requestId: randomUUID(),
-    parseId: media.parseId,
-    formatId: "18",
-    type: "video" as const,
-  }
-  const env = {
-    LUMOX_API_KEY: "test-only",
-    LUMOX_DAILY_CREDITS: "100",
-    UPSTASH_REDIS_REST_URL: "https://redis.invalid",
-    UPSTASH_REDIS_REST_TOKEN: "test-only",
-  }
-  for (const [key, value] of Object.entries(env)) {
-    const old = process.env[key]
-    process.env[key] = value
-    t.after(() => {
-      if (old === undefined) delete process.env[key]
-      else process.env[key] = old
+describe(
+  "isolated PostgreSQL download ledger",
+  {
+    // Each test owns the same isolated database and injects transport faults.
+    concurrency: false,
+  },
+  () => {
+    localPostgres()
+
+    test("R28: mandatory ledger suite uses a migrated private PostgreSQL database", async () => {
+      const result = await getDb().execute(sql`select current_database() as name,
+        inet_server_addr() is null as local_socket, to_regclass('provider_operations') as ledger`)
+      assert.match(String(result.rows[0].name), /^media_test_[a-f0-9]{32}$/)
+      assert.equal(result.rows[0].local_socket, true)
+      assert.equal(result.rows[0].ledger, "provider_operations")
     })
-  }
-  const state = {
-    posts: 0,
-    history: 0,
-    charges: 0,
-    writeFailures: 0,
-    lostReply: false,
-    mime: "video/mp4",
-    historyMime: "video/mp4",
-    historyId: 42,
-    header: "1",
-    body: 1,
-    settlementTimeout: false,
-  }
-  const values = new Map<string, string>()
-  function redis(args: string[]) {
-    const [cmd, key, count, target, prev, next] = args
-    if (cmd === "GET") return values.get(key) ?? null
-    if (cmd === "SET") {
-      values.set(key, count)
-      return "OK"
+
+    async function charges() {
+      const rows = await getDb().select().from(budgets)
+      return rows.reduce((sum, row) => sum + row.spent + row.reserved, 0)
     }
-    assert.equal(cmd, "EVAL")
-    if (target.startsWith("media:rate:")) return 0
-    if (target.startsWith("media:user:")) {
-      if ((values.get(target) ?? "") !== prev) return 0
-      const charged = next.includes('"recordId"')
-      if (charged && state.writeFailures > 0) {
-        state.writeFailures--
-        throw new Error("CAS unavailable")
+
+    const videoId = "abcdefghijk"
+    const media = {
+      ...normalizeMedia(
+        {
+          video_id: videoId,
+          is_live: false,
+          kind: "video",
+          videos: Array.from({ length: 10 }, (_, i) => ({
+            id: String(18 + i),
+            quality: "360p",
+            mime: "video/mp4",
+          })),
+          audios: [{ id: "0", bitrate: 128, mime: "audio/mp4" }],
+        },
+        videoId
+      ),
+      parseId: randomUUID(),
+    }
+
+    // Intercept every provider request. Only the database connection is real.
+    async function fixture(t: TestContext) {
+      const owner = randomUUID()
+      const input = {
+        requestId: randomUUID(),
+        parseId: media.parseId,
+        formatId: "18",
+        type: "video" as const,
       }
-      values.set(target, next)
-      if (charged && state.lostReply) {
-        state.lostReply = false
-        throw new Error("CAS response lost")
+      const env = {
+        LUMOX_API_KEY: "test-only",
+        LUMOX_DAILY_CREDITS: "100",
+        LUMOX_MAX_CREATE_COST: "10",
+        DOWNLOAD_CREATION_ENABLED: "true",
+        CRON_SECRET: "test-only",
       }
-      return 1
-    }
-    assert.ok(target.startsWith("media:credits:"))
-    if (Number(count) === 1) {
-      if (state.charges + Number(next) > Number(prev)) return 0
-      state.charges += Number(next)
-      return 1
-    }
-    if (values.has(prev)) return 0
-    values.set(prev, next)
-    state.charges += Number(next) - Number(args[6])
-    if (state.settlementTimeout) {
-      state.settlementTimeout = false
-      throw new Error("settlement response lost")
-    }
-    return state.charges
-  }
-  const file = "https://example.invalid/asset"
-  t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
-    if (url === env.UPSTASH_REDIS_REST_URL)
-      return Response.json({ result: redis(JSON.parse(String(options.body))) })
-    const ok = (data: unknown) => Response.json({ code: 200, data })
-    if (url.endsWith("/42/probe")) return ok({ ready: true })
-    if (url.includes("/records?")) {
-      state.history++
-      return ok({
-        list: [
+      for (const [key, value] of Object.entries(env)) {
+        const old = process.env[key]
+        process.env[key] = value
+        t.after(() => {
+          if (old === undefined) delete process.env[key]
+          else process.env[key] = old
+        })
+      }
+      const state = {
+        posts: 0,
+        history: 0,
+        probes: 0,
+        lostPost: false,
+        decline: false,
+        errorCode: 0,
+        noReceipt: false,
+        ready: true,
+        historyStatus: 1,
+        historyPage: 1,
+        historyFee: undefined as unknown,
+        pages: [] as number[],
+        badRow: false,
+        dbSkew: 0,
+        loseDispatch: false,
+        rollbackDispatch: false,
+        receiptFailures: 0,
+        settlementFailures: 0,
+        writeFailures: 0,
+        lostReply: false,
+        mime: "video/mp4",
+        historyMime: "video/mp4",
+        historyId: 42,
+        header: "1",
+        body: 1,
+        settlementTimeout: false,
+      }
+      // Fail before SQL execution or after COMMIT reached Postgres. Retrying
+      // these writes must never dispatch another billable provider request.
+      const query = Client.prototype.query
+      const lostCommit = new WeakSet<Client>()
+      t.mock.method(
+        Client.prototype,
+        "query",
+        async function (this: Client, request: any, ...args: any[]) {
+          // Only the test driver controls PostgreSQL time. Moving the app clock
+          // independently exercises workers with different system clocks.
+          if (request.text?.includes("clock_timestamp()")) {
+            request = {
+              ...request,
+              text: request.text.replaceAll(
+                "clock_timestamp()",
+                "to_timestamp(" + (now + state.dbSkew) + " / 1000.0)"
+              ),
+            }
+          }
+          const text = String(request.text ?? request).toLowerCase()
+          if (text.startsWith('insert into "download_tasks"')) {
+            if (state.rollbackDispatch) throw new Error("injected transaction rollback")
+            if (state.loseDispatch) lostCommit.add(this)
+          }
+          if (text.startsWith('update "provider_daily_budgets"') && state.settlementFailures > 0) {
+            state.settlementFailures--
+            throw new Error("injected settlement failure")
+          }
+          if (
+            text.startsWith('update "provider_operations"') &&
+            text.includes("record_id") &&
+            !text.includes("returning") &&
+            state.receiptFailures > 0
+          ) {
+            state.receiptFailures--
+            throw new Error("injected receipt failure")
+          }
+          if (text.startsWith('update "download_tasks"') && state.writeFailures > 0) {
+            state.writeFailures--
+            throw new Error("injected task write fault")
+          }
+          if (text.startsWith('update "download_tasks"') && state.lostReply) {
+            lostCommit.add(this)
+            state.lostReply = false
+          }
+          if (text.startsWith('update "provider_daily_budgets"') && state.settlementTimeout) {
+            lostCommit.add(this)
+            state.settlementTimeout = false
+          }
+          const result = await Reflect.apply(query, this, [request, ...args])
+          if (text === "commit" && lostCommit.delete(this))
+            throw new Error("lost commit acknowledgement")
+          return result
+        }
+      )
+      const file = "https://example.invalid/asset"
+      t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+        const ok = (data: unknown) => Response.json({ code: 200, data })
+        if (url.endsWith("/probe")) {
+          state.probes++
+          return ok({ ready: state.ready })
+        }
+        if (url.includes("/records?")) {
+          state.history++
+          const page = Number(new URL(url).searchParams.get("page"))
+          state.pages.push(page)
+          if (page < state.historyPage) return ok({ list: Array(20).fill({ id: "bad" }) })
+          return ok({
+            list: [
+              ...(state.badRow ? [{ id: null }] : []),
+              {
+                id: state.historyId,
+                video_id: videoId,
+                resource_type: "video",
+                quality_id: "18",
+                created_at: new Date().toISOString(),
+                mime: state.historyMime,
+                status: state.historyStatus,
+                file_url: file,
+                credits: state.historyFee ?? state.body,
+              },
+            ],
+          })
+        }
+        assert.ok(url.endsWith("/download"))
+        assert.equal(options.method, "POST")
+        state.posts++
+        if (state.lostPost) throw new Error("network timeout")
+        if (state.decline)
+          return Response.json({ code: 40001 }, { status: 400, headers: { "x-lumox-cost": "0" } })
+        const body = JSON.parse(String(options.body))
+        return Response.json(
           {
-            id: state.historyId,
-            video_id: videoId,
-            resource_type: "video",
-            quality_id: "18",
-            created_at: new Date().toISOString(),
-            mime: state.historyMime,
-            status: 1,
-            file_url: file,
-            credits: state.body,
+            code: state.errorCode || 200,
+            data: {
+              video_id: videoId,
+              record_id: state.noReceipt ? undefined : 41 + state.posts,
+              type: body.type,
+              quality_id: body.quality_id,
+              mime: body.type === "audio" ? "audio/mp4" : state.mime,
+              credits_cost: state.body,
+              file,
+            },
           },
-        ],
+          { status: state.errorCode ? 502 : 200, headers: { "x-lumox-cost": state.header } }
+        )
+      })
+      let now = Date.parse("2026-12-15T12:00:00Z")
+      t.mock.method(Date, "now", () => now)
+      await saveParse(owner, { media, url: "https://www.youtube.com/watch?v=" + videoId })
+      return {
+        owner,
+        input,
+        state,
+        advance: (seconds: number) => {
+          now += seconds * 1000
+        },
+        start: (id: string = input.requestId) => startDownload(owner, { ...input, requestId: id }),
+        check: () => checkTask(owner, input.requestId),
+        file: () => getFile(owner, input.requestId),
+      }
+    }
+
+    // A history lookup can resolve the budget, but cannot adjudicate a conflict.
+    for (const [label, amount, cron] of [
+      ["R29", 2, true],
+      ["R30", 0, false],
+    ] as const) {
+      test(label + ": conflicting receipt stays visible after history settlement", async (t) => {
+        const { state, start, advance, check, owner, input } = await fixture(t)
+        state.header = "0"
+        state.errorCode = 50001
+        await start()
+        state.body = amount
+        advance(6)
+        if (cron) await reconcileDownloads()
+        else assert.equal((await check()).task.status, "preparing")
+        const { rows } = await listCostReviews()
+        assert.equal(rows.length, 1)
+        assert.deepEqual(
+          [rows[0].header, rows[0].body, rows[0].initial, rows[0].net],
+          [0, 1, amount, amount]
+        )
+        assert.equal(await charges(), amount)
+        await applyConfirmedCost(proof(owner, input.requestId))
+        assert.equal((await listCostReviews()).rows.length, 0)
+        assert.equal(await charges(), 1)
+        assert.equal(state.posts, 1)
       })
     }
-    assert.ok(url.endsWith("/download"))
-    assert.equal(options.method, "POST")
-    state.posts++
-    return Response.json(
-      {
-        code: 200,
-        data: {
-          video_id: videoId,
-          record_id: 42,
-          type: "video",
-          quality_id: "18",
-          mime: state.mime,
-          credits_cost: state.body,
-          file,
-        },
-      },
-      { headers: { "x-lumox-cost": state.header } }
-    )
-  })
-  let now = Date.parse("2026-12-15T12:00:00Z")
-  t.mock.method(Date, "now", () => now)
-  await saveParse(owner, { media, url: "https://www.youtube.com/watch?v=" + videoId })
-  return {
-    owner,
-    input,
-    state,
-    advance: (seconds: number) => {
-      now += seconds * 1000
-    },
-    start: (id: string = input.requestId) => startDownload(owner, { ...input, requestId: id }),
-    check: () => checkTask(owner, input.requestId),
-    file: () => getFile(owner, input.requestId),
+
+    test("R31: ambiguous POST plus a failed write keeps the original operation recoverable", async (t) => {
+      const { state, start, advance, check, owner } = await fixture(t)
+      state.lostPost = true
+      state.writeFailures = 3
+      await assert.rejects(start(), /unknown/)
+      advance(36)
+      assert.equal((await check()).task.status, "reconciling")
+      assert.equal((await start(randomUUID())).reused, true)
+      assert.equal((await readQuota(owner)).quota.pending, 1)
+      assert.equal(await charges(), 10)
+      assert.equal(state.posts, 1)
+    })
+
+    test("R31: a transient state write only retries persistence of an unowned fee", async (t) => {
+      const { state, start } = await fixture(t)
+      state.noReceipt = true
+      state.writeFailures = 1
+      assert.equal((await start()).task.status, "reconciling")
+      assert.equal((await listCostReviews()).rows[0].header, 1)
+      assert.equal(state.posts, 1)
+      assert.equal(await charges(), 10)
+    })
+
+    test("R33: absent credentials block new reservations without blocking reuse", async (t) => {
+      const { state, start, owner } = await fixture(t)
+      process.env.LUMOX_API_KEY = " "
+      await assert.rejects(start(), /service/)
+      assert.equal(state.posts, 0)
+      assert.equal((await readQuota(owner)).quota.pending, 0)
+      assert.equal((await getDb().select().from(operations)).length, 0)
+      assert.equal(await charges(), 0)
+      process.env.LUMOX_API_KEY = "offline"
+      await start()
+      delete process.env.LUMOX_API_KEY
+      assert.equal((await start(randomUUID())).reused, true)
+      assert.equal(state.posts, 1)
+    })
+
+    for (const fee of [-1, "bad", 1.5]) {
+      test("R34: a failed owned record returns the user slot despite fee " + fee, async (t) => {
+        const { state, start, advance, check } = await fixture(t)
+        state.header = ""
+        state.body = -1
+        await start()
+        state.historyStatus = 2
+        state.historyFee = fee
+        advance(6)
+        const result = await check()
+        assert.equal(result.task.status, "failed")
+        assert.equal(result.quota.pending, 0)
+        assert.equal(result.quota.used, 0)
+        assert.equal((await listCostReviews()).rows.length, 1)
+        assert.equal(await charges(), 10)
+        assert.equal(state.posts, 1)
+      })
+    }
+    test("R34: cron releases a failed file without assuming a refund when the browser closes", async (t) => {
+      const { state, start, owner } = await fixture(t)
+      state.header = ""
+      state.body = -1
+      state.historyStatus = 2
+      await start()
+      await reconcileDownloads()
+      assert.equal((await readQuota(owner)).quota.pending, 0)
+      assert.equal(await charges(), 10)
+      assert.equal((await listCostReviews()).rows.length, 1)
+      assert.equal(state.posts, 1)
+    })
+
+    for (const status of [1, 2]) {
+      test(
+        "R35: verified cost survives conflicting history for delivery status " + status,
+        async (t) => {
+          const { state, start, advance, check, owner, input } = await fixture(t)
+          state.header = ""
+          state.body = -1
+          await start()
+          await resolveUnsettled(proof(owner, input.requestId))
+          state.historyStatus = status
+          state.body = 2
+          advance(6)
+          const result = await check()
+          assert.equal(result.task.status, status === 1 ? "ready" : "failed")
+          assert.equal(result.quota.pending, 0)
+          assert.equal(result.quota.used, status === 1 ? 1 : 0)
+          assert.equal(await charges(), 1)
+          assert.equal((await listCostReviews()).rows.length, 1)
+          assert.equal(state.posts, 1)
+        }
+      )
+    }
+    test("R36: missing fees never suppress a valid owned file or imply a free creation", async (t) => {
+      const { state, start, advance, check, file } = await fixture(t)
+      state.header = ""
+      state.body = -1
+      state.historyId = 43
+      assert.equal((await start()).task.status, "preparing")
+      advance(6)
+      assert.equal((await check()).task.status, "ready")
+      assert.equal((await file()).url, "https://example.invalid/asset")
+      assert.equal((await check()).quota.used, 1)
+      assert.equal(await charges(), 10)
+      assert.equal((await listCostReviews()).rows.length, 1)
+      assert.equal(state.probes, 1)
+      assert.equal(state.posts, 1)
+    })
+
+    test("R40: the next cron scan continues at page four even after task cleanup", async (t) => {
+      const { state, start, advance } = await fixture(t)
+      state.header = ""
+      state.body = -1
+      state.historyPage = 4
+      await start()
+      state.body = 1
+      await reconcileDownloads()
+      assert.equal(await charges(), 10)
+      await getDb().delete(tasks)
+      advance(901)
+      await Promise.all([reconcileDownloads(), reconcileDownloads()])
+      assert.deepEqual(state.pages, [1, 2, 3, 4])
+      assert.equal(await charges(), 1)
+      assert.equal(state.posts, 1)
+    })
+
+    test("R41: foreground checks page in bounded batches and restart after the last short page", async (t) => {
+      const { state, start, advance, check } = await fixture(t)
+      state.mime = "audio/mp4"
+      state.historyPage = 4
+      state.historyId = 43
+      await start()
+      advance(6)
+      await check()
+      assert.deepEqual(state.pages, [1, 2, 3])
+      advance(16)
+      assert.equal((await check()).task.status, "reconciling")
+      state.historyId = 42
+      state.historyPage = 1
+      advance(16)
+      assert.equal((await check()).task.status, "preparing")
+      assert.deepEqual(state.pages, [1, 2, 3, 4, 1])
+      assert.equal(state.posts, 1)
+    })
+
+    for (const code of [40072, 50001, 50002, 50003]) {
+      test(
+        "R15: paid error " + code + " preserves the owned receipt and prevents another POST",
+        async (t) => {
+          const { start, state } = await fixture(t)
+          state.errorCode = code
+          assert.equal((await start()).task.status, "reconciling")
+          assert.equal((await start(randomUUID())).reused, true)
+          assert.equal(state.posts, 1)
+          const [row] = await getDb().select().from(operations)
+          assert.equal(row.recordId, "42")
+          assert.equal(row.headerCost, 1)
+          assert.equal(row.review, true)
+          assert.equal(await charges(), 1)
+        }
+      )
+    }
+
+    test("R15: conflicting zero fee on an error cannot release the hold", async (t) => {
+      const { state, start } = await fixture(t)
+      state.errorCode = 50001
+      state.header = "0"
+      await start()
+      const [row] = await getDb().select().from(operations)
+      assert.equal(row.headerCost, 0)
+      assert.equal(row.bodyCost, 1)
+      assert.equal(row.recordId, "42")
+      assert.equal(row.status, "reconciliation_required")
+      assert.equal(await charges(), 10)
+      assert.equal((await start(randomUUID())).reused, true)
+      assert.equal(state.posts, 1)
+      await reconcileDownloads()
+      assert.equal(await charges(), 1)
+    })
+
+    test("R16: unowned charge and ambiguous rejection stay held, explicit zero rejection releases", async (t) => {
+      const { owner, input, start, state } = await fixture(t)
+      state.noReceipt = true
+      state.errorCode = 50002
+      await start()
+      const [row] = await getDb().select().from(operations)
+      assert.equal(row.headerCost, 1)
+      assert.equal(row.recordId, null)
+      assert.equal(row.status, "reconciliation_required")
+      assert.equal((await start(randomUUID())).reused, true)
+      state.header = ""
+      state.body = -1
+      const attempt = (formatId: string) =>
+        startDownload(owner, { ...input, formatId, requestId: randomUUID() })
+      assert.equal((await attempt("19")).task.status, "reconciling")
+      state.decline = true
+      await assert.rejects(attempt("20"), /invalid_format/)
+      assert.equal(await charges(), 20)
+      assert.equal((await readQuota(owner)).quota.pending, 2)
+      assert.equal(state.posts, 3)
+    })
+
+    test("R17: expiry survives a clock reversal after a replacement takes the last slot", async (t) => {
+      const { owner, input, start, check, state, advance } = await fixture(t)
+      await start()
+      advance(1)
+      for (const formatId of ["19", "20"]) {
+        const requestId = randomUUID()
+        await startDownload(owner, { ...input, formatId, requestId })
+        await checkTask(owner, requestId)
+      }
+      advance(599.001)
+      const replacement = await start(randomUUID())
+      assert.equal(replacement.reused, false)
+      advance(-0.002)
+      const old = await check()
+      assert.equal(old.task.status, "expired")
+      assert.equal(old.quota.pending, 1)
+      assert.equal((await checkTask(owner, replacement.task.downloadId)).quota.used, 3)
+      assert.equal((await readQuota(owner)).quota.used, 3)
+      assert.equal(state.probes, 3)
+    })
+
+    test("R18: database time wins over a slow worker at the expiry boundary", async (t) => {
+      const { owner, state, start, check, file } = await fixture(t)
+      await start()
+      state.dbSkew = 600001
+      assert.equal((await check()).task.status, "expired")
+      state.dbSkew = 599999
+      await assert.rejects(file(), /expired/)
+      assert.equal((await readQuota(owner)).quota.remaining, 3)
+      assert.equal(state.probes, 0)
+      assert.equal((await getDb().select().from(usage)).length, 0)
+    })
+
+    function proof(owner: string, taskId: string) {
+      return {
+        owner,
+        taskId,
+        recordId: "42",
+        videoId,
+        resourceType: "video",
+        formatId: "18",
+        finalCost: 1,
+        revision: 1,
+        evidenceId: "operator-1",
+        reason: "independently verified receipt",
+      }
+    }
+
+    test("R19: first evidence settles a lost receipt once after cleanup, even on concurrent replay", async (t) => {
+      const { start, owner, input, state, advance } = await fixture(t)
+      state.receiptFailures = 3
+      await assert.rejects(start(), /unknown/)
+      advance(1300)
+      await reconcileDownloads()
+      await cleanup(
+        new Request("https://example.invalid/api/cron/cleanup", {
+          headers: { authorization: "Bearer test-only" },
+        })
+      )
+      assert.equal((await getDb().select().from(tasks)).length, 0)
+      const data = proof(owner, input.requestId)
+      await assert.rejects(resolveUnsettled({ ...data, formatId: "21" }), /conflict/)
+      await assert.rejects(resolveUnsettled({ ...data, recordId: null }))
+      assert.equal(await charges(), 10)
+      const result = await Promise.all([resolveUnsettled(data), resolveUnsettled(data)])
+      assert.deepEqual(result.sort(), ["duplicate", "settled"])
+      assert.equal(await charges(), 1)
+      assert.equal((await getDb().select().from(adjustments)).length, 1)
+      assert.equal((await readQuota(owner)).quota.used, 0)
+      assert.equal((await listCostReviews()).rows.length, 0)
+      assert.equal(state.posts, 1)
+    })
+
+    test("R20: verified no charge releases both holds exactly once", async (t) => {
+      const { start, owner, input, state, advance } = await fixture(t)
+      state.lostPost = true
+      await start()
+      advance(36)
+      await reconcileDownloads()
+      const data = {
+        ...proof(owner, input.requestId),
+        recordId: null,
+        finalCost: 0,
+        reason: "verified no dispatch charge",
+      }
+      assert.equal(await resolveUnsettled(data), "released")
+      assert.equal(await resolveUnsettled(data), "duplicate")
+      await assert.rejects(resolveUnsettled({ ...data, recordId: "42", finalCost: 1 }), /conflict/)
+      assert.equal((await readQuota(owner)).quota.remaining, 3)
+      assert.equal(await charges(), 0)
+      assert.equal(state.posts, 1)
+    })
+
+    test("R21: review cursor and task lookup retain unresolved operations across scans", async (t) => {
+      const { start, owner, input, state, advance } = await fixture(t)
+      state.lostPost = true
+      await start()
+      await startDownload(owner, { ...input, formatId: "19", requestId: randomUUID() })
+      advance(36)
+      await reconcileDownloads()
+      await reconcileDownloads()
+      const first = await listCostReviews({ limit: 1 })
+      assert.ok(first.next)
+      const last = await listCostReviews({ limit: 1, after: first.next })
+      assert.equal(last.next, undefined)
+      assert.notEqual(first.rows[0].taskId, last.rows[0].taskId)
+      const target = await listCostReviews({ taskId: input.requestId })
+      assert.deepEqual(
+        target.rows.map((row) => row.taskId),
+        [input.requestId]
+      )
+      assert.equal(state.history, 0)
+      assert.equal(state.posts, 2)
+    })
+
+    test("R23: slow probes check owned history at a bounded cadence and retain actual cost", async (t) => {
+      const { state, start, check, advance } = await fixture(t)
+      state.ready = false
+      state.historyStatus = 2
+      state.historyId = 43
+      await start()
+      for (let i = 0; i < 5; i++) {
+        advance(5)
+        assert.equal((await check()).task.status, "preparing")
+      }
+      assert.equal(state.history, 0)
+      advance(5)
+      assert.equal((await check()).task.status, "preparing")
+      state.historyId = 42
+      for (let i = 0; i < 5; i++) {
+        advance(5)
+        await check()
+      }
+      assert.equal(state.history, 1)
+      advance(5)
+      const result = await check()
+      assert.equal(result.task.status, "failed")
+      assert.equal(result.quota.remaining, 3)
+      assert.equal(state.history, 2)
+      assert.equal(state.posts, 1)
+      assert.equal(await charges(), 1)
+    })
+
+    test("R24: exact record on page two survives malformed unrelated rows", async (t) => {
+      const { state, start, check, advance } = await fixture(t)
+      state.mime = "audio/mp4"
+      state.badRow = true
+      state.historyPage = 2
+      await start()
+      advance(6)
+      assert.equal((await check()).task.status, "preparing")
+      assert.equal(state.history, 2)
+      assert.equal(state.posts, 1)
+    })
+
+    test("R25: bounded history scans defer missing evidence without blocking other settlements", async (t) => {
+      const { owner, input, state, start } = await fixture(t)
+      state.header = ""
+      state.body = -1
+      state.historyPage = 99
+      await start()
+      state.header = "1"
+      state.body = 1
+      state.settlementFailures = 3
+      await startDownload(owner, { ...input, formatId: "19", requestId: randomUUID() })
+      assert.equal((await reconcileDownloads()).completed, 1)
+      assert.equal(state.history, 3)
+      assert.equal((await reconcileDownloads()).scanned, 0)
+      assert.equal(await charges(), 11)
+      assert.equal(state.posts, 2)
+    })
+
+    test("R25: one broken settlement cannot monopolize the next scan", async (t) => {
+      const { state, start, advance } = await fixture(t)
+      state.settlementFailures = 4
+      await start()
+      assert.deepEqual(await reconcileDownloads(), { scanned: 1, completed: 0, failed: 1 })
+      assert.equal((await reconcileDownloads()).scanned, 0)
+      advance(901)
+      assert.equal((await reconcileDownloads()).completed, 1)
+      assert.equal(await charges(), 1)
+      assert.equal(state.posts, 1)
+    })
+
+    test("different visitors race for the last provider slot, loser keeps their free quota", async (t) => {
+      const { owner, input, start, state } = await fixture(t)
+      process.env.LUMOX_DAILY_CREDITS = "10"
+      const other = randomUUID()
+      const secondParse = { ...media, parseId: randomUUID() }
+      await saveParse(other, {
+        media: secondParse,
+        url: "https://www.youtube.com/watch?v=" + videoId,
+      })
+      const attempts = await Promise.allSettled([
+        start(),
+        startDownload(other, { ...input, parseId: secondParse.parseId }),
+      ])
+      assert.equal(attempts.filter((r) => r.status === "fulfilled").length, 1)
+      assert.equal(state.posts, 1)
+      const left = await Promise.all(
+        [owner, other].map(async (id) => (await readQuota(id)).quota.remaining)
+      )
+      assert.deepEqual(left.sort(), [2, 3])
+      assert.equal((await getDb().select().from(operations)).length, 1)
+      assert.equal(await charges(), 1)
+    })
+
+    test("missing creation costs are resolved only from the exact provider history record", async (t) => {
+      const { state, start, advance } = await fixture(t)
+      state.header = ""
+      state.body = -1
+      state.historyId = 43
+      assert.equal((await start()).task.status, "preparing")
+      assert.equal(await charges(), 10)
+      state.body = 2
+      await reconcileDownloads()
+      assert.equal(await charges(), 10)
+      state.historyId = 42
+      advance(901)
+      await Promise.all([reconcileDownloads(), reconcileDownloads()])
+      assert.equal(await charges(), 2)
+      const [op] = await getDb().select().from(operations)
+      assert.equal(op.bodyCost, null)
+      assert.equal(op.headerCost, null)
+      assert.equal(op.cost, 2)
+      assert.equal(state.history, 2)
+      assert.equal(state.posts, 1)
+    })
+
+    test("R08/R09 an alias restores the same owner and a charged creating task survives 75s", async (t) => {
+      const { owner, input, state, start, advance } = await fixture(t)
+      state.writeFailures = 3
+      await assert.rejects(start(), /unknown/)
+      const alias = randomUUID()
+      assert.equal((await start(alias)).reused, true)
+      advance(75)
+      const recovered = await restore(owner, alias)
+      assert.equal(recovered.task.downloadId, input.requestId)
+      assert.equal(recovered.task.status, "creating")
+      assert.equal(recovered.quota.pending, 1)
+      await assert.rejects(restore(randomUUID(), alias), /expired/)
+      assert.equal((await checkTask(owner, alias)).task.status, "preparing")
+      assert.equal(state.history, 1)
+      assert.equal(state.posts, 1)
+    })
+
+    test("original and alias cannot spend again after link and task cleanup", async (t) => {
+      const { owner, input, state, advance, start, check } = await fixture(t)
+      const alias = randomUUID()
+      await start()
+      assert.equal((await start(alias)).task.downloadId, input.requestId)
+      await check()
+      advance(660)
+      assert.equal((await start(alias)).task.status, "expired")
+      advance(600)
+      await assert.rejects(start(), /expired/)
+      await assert.rejects(start(alias), /expired/)
+      assert.equal(state.posts, 1)
+      assert.equal(await charges(), 1)
+      assert.equal((await readQuota(owner)).quota.used, 1)
+      assert.equal((await start(randomUUID())).reused, false)
+      assert.equal(state.posts, 2)
+    })
+
+    test("a MIME mismatch retains the charge and recovers only the owned record", async (t) => {
+      const { state, start, advance, check, file } = await fixture(t)
+      state.mime = "audio/mp4"
+      state.historyId = 43
+      assert.equal((await start()).task.status, "reconciling")
+      assert.equal(await charges(), 1)
+      advance(6)
+      assert.equal((await check()).task.status, "reconciling")
+      await assert.rejects(file(), /pending/)
+      state.historyId = 42
+      advance(16)
+      assert.equal((await check()).task.status, "preparing")
+      advance(4)
+      assert.equal((await check()).task.status, "ready")
+      assert.equal(state.history, 2)
+      assert.equal(state.posts, 1)
+      assert.equal(await charges(), 1)
+    })
+
+    test("R07 confirmed wrong file releases the user slot but retains actual spend", async (t) => {
+      const { state, start, advance, check, file } = await fixture(t)
+      state.mime = state.historyMime = "audio/mp4"
+      await start()
+      advance(6)
+      const result = await check()
+      assert.equal(result.task.status, "failed")
+      assert.equal(result.quota.remaining, 3)
+      assert.equal((await check()).quota.used, 0)
+      assert.equal((await getDb().select().from(adjustments)).length, 0)
+      await assert.rejects(file())
+      assert.equal(await charges(), 1)
+    })
+
+    test("transient storage faults and lost replies retry writes only", async (t) => {
+      const { state, start, check } = await fixture(t)
+      state.writeFailures = 1
+      state.lostReply = true
+      state.settlementTimeout = true
+      assert.equal((await start()).task.status, "preparing")
+      assert.equal(state.writeFailures, 0)
+      assert.equal(state.lostReply, false)
+      assert.equal(state.settlementTimeout, false)
+      assert.equal((await check()).quota.used, 1)
+      assert.equal(state.posts, 1)
+      assert.equal(await charges(), 1)
+    })
+
+    test("receipt recovers a paid creation after exhausting account writes", async (t) => {
+      const { state, start, check, advance } = await fixture(t)
+      state.writeFailures = 3
+      await assert.rejects(start(), /unknown/)
+      assert.equal((await start()).reused, true)
+      advance(36)
+      assert.equal((await check()).task.status, "preparing")
+      advance(6)
+      assert.equal((await check()).quota.used, 1)
+      assert.equal(state.history, 1)
+      assert.equal(state.posts, 1)
+      assert.equal(await charges(), 1)
+    })
+
+    test("discounted gateway charge wins and a conflict remains auditable", async (t) => {
+      const { state, owner, start } = await fixture(t)
+      state.body = 10
+      const warnings = t.mock.method(console, "warn", () => {})
+      await start()
+      const [task] = (await readAccount(owner)).tasks
+      assert.equal(await charges(), 1)
+      assert.equal(task.cost, 1)
+      assert.equal(task.reported, 10)
+      const [row] = await getDb().select().from(operations)
+      assert.equal(row.headerCost, 1)
+      assert.equal(row.bodyCost, 10)
+      assert.equal(row.review, true)
+      assert.ok(
+        warnings.mock.calls.some((c) => String(c.arguments[0]).includes("billing mismatch"))
+      )
+    })
+
+    test("malformed fee header uses validated body, never a zero from coercion", async (t) => {
+      const { state, start } = await fixture(t)
+      state.header = ""
+      state.body = 3
+      await start()
+      assert.equal(await charges(), 3)
+    })
+
+    test("VIP settlement is idempotent and reserves the full maximum at the boundary", async (t) => {
+      const { owner, state, input } = await fixture(t)
+      process.env.LUMOX_DAILY_CREDITS = "10"
+      await startDownload(owner, input)
+      await Promise.all(
+        [1, 1, 1].map((cost) => recordOutcome(owner, input.requestId, { recordId: "42", cost }))
+      )
+      assert.equal(await charges(), 1)
+      const next = (formatId: string) =>
+        startDownload(owner, { ...input, requestId: randomUUID(), formatId })
+      await assert.rejects(next("19"), /service/)
+      assert.equal((await readQuota(owner)).quota.pending, 1)
+      process.env.LUMOX_DAILY_CREDITS = "11"
+      state.lostPost = true
+      const attempts = await Promise.allSettled([next("19"), next("20")])
+      assert.equal(attempts.filter((r) => r.status === "fulfilled").length, 1)
+      assert.equal(await charges(), 11)
+      assert.equal(state.posts, 2)
+    })
+
+    test("20 concurrent submissions and probes share one charge, including request aliases", async (t) => {
+      const { owner, input, start, check, state, file } = await fixture(t)
+      const ids = Array.from({ length: 20 }, (_, n) => (n % 2 ? randomUUID() : input.requestId))
+      const results = await Promise.all(ids.map((id) => start(id)))
+      assert.equal(new Set(results.map((r) => r.task.downloadId)).size, 1)
+      assert.equal(results.filter((r) => !r.reused).length, 1)
+      assert.equal(state.posts, 1)
+      await Promise.all(Array.from({ length: 20 }, () => check()))
+      assert.equal(state.probes, 1)
+      assert.equal((await check()).quota.used, 1)
+      assert.deepEqual(await file(), await getFile(owner, ids[1]))
+      assert.equal(await charges(), 1)
+      await assert.rejects(getFile(randomUUID(), ids[1]), /expired/)
+      await assert.rejects(startDownload(owner, { ...input, formatId: "19" }), /conflict/)
+      assert.equal(state.posts, 1)
+    })
+
+    test("ten distinct concurrent files including audio share three slots, without affecting another visitor", async (t) => {
+      const { owner, input, state } = await fixture(t)
+      const first = await startDownload(owner, { ...input, type: "audio", formatId: "0" })
+      const results = await Promise.allSettled(
+        Array.from({ length: 9 }, (_, n) =>
+          startDownload(owner, { ...input, requestId: randomUUID(), formatId: String(18 + n) })
+        )
+      )
+      const accepted = [first]
+      for (const result of results) {
+        if (result.status === "fulfilled") accepted.push(result.value)
+        else assert.equal(result.reason.code, "limit")
+      }
+      assert.equal(accepted.length, 3)
+      assert.equal(state.posts, 3)
+      assert.equal((await readQuota(owner)).quota.pending, 3)
+      await Promise.all(accepted.map((r) => checkTask(owner, r.task.downloadId)))
+      const { quota } = await readQuota(owner)
+      assert.equal(quota.used, 3)
+      assert.equal(quota.pending, 0)
+      assert.equal(quota.remaining, 0)
+      assert.equal((await readQuota(randomUUID())).quota.remaining, 3)
+      assert.equal(await charges(), 3)
+    })
+
+    test("a cross-midnight probe settles the original UTC day exactly once", async (t) => {
+      const { owner, input, check, advance } = await fixture(t)
+      advance(43197)
+      const parseId = randomUUID()
+      await saveParse(owner, {
+        media: { ...media, parseId },
+        url: "https://www.youtube.com/watch?v=" + videoId,
+      })
+      await startDownload(owner, { ...input, parseId })
+      advance(5)
+      await Promise.all([check(), check()])
+      assert.equal((await readQuota(owner)).quota.remaining, 3)
+      assert.deepEqual(await getDb().select().from(usage), [{ owner, day: "2026-12-15", used: 1 }])
+      assert.equal((await getDb().select().from(budgets))[0].day, "2026-12-15")
+    })
+
+    test("R01 a missing database and a rollback after reservation both block dispatch", async (t) => {
+      const { owner, start, state } = await fixture(t)
+      const url = process.env.DATABASE_URL
+      delete process.env.DATABASE_URL
+      try {
+        await assert.rejects(start(), /service/)
+      } finally {
+        process.env.DATABASE_URL = url
+      }
+      state.rollbackDispatch = true
+      await assert.rejects(start(), /service/)
+      assert.equal(state.posts, 0)
+      assert.equal((await readQuota(owner)).quota.remaining, 3)
+      assert.equal((await getDb().select().from(requests)).length, 0)
+      assert.equal((await getDb().select().from(operations)).length, 0)
+      assert.equal(await charges(), 0)
+    })
+
+    test("R02 an independent session finds a lost commit; only an unsent intent can be cancelled", async (t) => {
+      const { owner, input, state, start, advance, check } = await fixture(t)
+      state.loseDispatch = true
+      const restored = await start()
+      assert.equal(restored.task.downloadId, input.requestId)
+      assert.equal(restored.reused, true)
+      assert.equal((await start()).quota.pending, 1)
+      assert.equal(await charges(), 10)
+      advance(36)
+      assert.equal((await reconcileDownloads()).completed, 1)
+      assert.equal((await check()).task.status, "failed")
+      assert.equal((await readQuota(owner)).quota.remaining, 3)
+      assert.equal(await claimDispatch(owner, input.requestId), false)
+      assert.equal((await start()).reused, true)
+      assert.equal(state.posts, 0)
+      assert.equal(await charges(), 0)
+    })
+
+    test("R02 an ambiguous POST is never resent or treated as unpaid by a scan", async (t) => {
+      const { owner, input, state, start, advance } = await fixture(t)
+      state.lostPost = true
+      await start()
+      advance(36)
+      await reconcileDownloads()
+      await reconcileDownloads()
+      await start()
+      assert.equal(await claimDispatch(owner, input.requestId), false)
+      assert.equal((await readQuota(owner)).quota.pending, 1)
+      assert.equal(await charges(), 10)
+      assert.equal(state.posts, 1)
+      const [operation] = await getDb().select().from(operations)
+      assert.equal(operation.status, "reconciliation_required")
+      assert.equal(operation.review, true)
+    })
+
+    async function budget() {
+      const [row] = await getDb().select().from(budgets)
+      return { day: row.day, reserved: row.reserved, spent: row.spent }
+    }
+
+    test("R03 a ready file repairs a failed settlement without charging the user twice", async (t) => {
+      const { state, start, check } = await fixture(t)
+      state.settlementFailures = 3
+      await start()
+      assert.equal((await check()).task.status, "ready")
+      assert.deepEqual(await budget(), { day: "2026-12-15", reserved: 10, spent: 0 })
+      const [pending] = await getDb().select().from(operations)
+      assert.equal(pending.cost, 1)
+      assert.equal(pending.status, "settlement_pending")
+      const responses = await Promise.all([check(), check()])
+      assert.ok(responses.every((r) => r.quota.used === 1 && r.quota.pending === 0))
+      assert.deepEqual(await budget(), { day: "2026-12-15", reserved: 0, spent: 1 })
+      assert.equal(state.posts, 1)
+    })
+
+    test("R04 authenticated cron settles after tab close and expiry even with creation disabled", async (t) => {
+      const { owner, state, start, advance } = await fixture(t)
+      state.settlementFailures = 3
+      await start()
+      advance(1500)
+      process.env.DOWNLOAD_CREATION_ENABLED = "false"
+      const url = "https://example.invalid/api/cron/download-reconcile"
+      assert.equal((await scan(new Request(url))).status, 401)
+      assert.equal(await charges(), 10)
+      for (const expected of [1, 0]) {
+        const response = await scan(
+          new Request(url, { headers: { authorization: "Bearer test-only" } })
+        )
+        assert.equal(response.status, 200)
+        assert.equal((await response.json()).completed, expected)
+        assert.equal(await charges(), 1)
+      }
+      assert.equal((await readQuota(owner)).quota.remaining, 3)
+      await assert.rejects(start(randomUUID()), /service/)
+      assert.equal(state.posts, 1)
+    })
+
+    for (const concurrency of [1, 2]) {
+      test(
+        concurrency === 1
+          ? "R05 a verified refund adjusts the original UTC budget only"
+          : "R06 concurrent adjustment and replay apply a single delta",
+        async (t) => {
+          const { owner, input, state, start, check, advance } = await fixture(t)
+          await start()
+          await check()
+          advance(86400)
+          const evidence = {
+            owner,
+            taskId: input.requestId,
+            recordId: "42",
+            evidenceId: "review-order-1",
+            revision: 1,
+            finalCost: 0,
+            reason: "confirmed refund",
+          }
+          const outcomes = await Promise.all(
+            Array.from({ length: concurrency }, () => applyConfirmedCost(evidence))
+          )
+          assert.equal(outcomes.filter((o) => o === "adjusted").length, 1)
+          assert.equal(await applyConfirmedCost(evidence), "duplicate")
+          assert.equal(await applyConfirmedCost({ ...evidence, finalCost: 10 }), "review")
+          await assert.rejects(applyConfirmedCost({ ...evidence, recordId: "43" }), /conflict/)
+          assert.deepEqual(await budget(), { day: "2026-12-15", reserved: 0, spent: 0 })
+          const ledger = await getDb().select().from(adjustments)
+          assert.equal(ledger.length, 1)
+          assert.equal(ledger[0].delta, -1)
+          const [op] = await getDb().select().from(operations)
+          assert.equal(op.cost, 1)
+          assert.equal(op.netCost, 0)
+          assert.equal(op.review, true)
+          assert.equal((await getDb().select().from(usage))[0].used, 1)
+          assert.equal(state.posts, 1)
+        }
+      )
+    }
+
+    test("a confirmed rejection releases both holds, a lost POST keeps the cost unresolved", async (t) => {
+      const { state, owner, start, advance } = await fixture(t)
+      state.decline = true
+      await assert.rejects(start(), /invalid_format/)
+      assert.equal((await readQuota(owner)).quota.remaining, 3)
+      assert.equal(await charges(), 0)
+      state.decline = false
+      state.lostPost = true
+      const pending = await start(randomUUID())
+      assert.equal(pending.task.status, "reconciling")
+      assert.equal(pending.quota.pending, 1)
+      assert.equal((await start(randomUUID())).reused, true)
+      advance(601)
+      assert.equal((await readQuota(owner)).quota.remaining, 3)
+      assert.equal(await charges(), 10)
+      assert.equal(state.posts, 2)
+    })
+
+    test("receipt retries and ownership checks never hand another task a provider record", async (t) => {
+      const { state, owner, input, start } = await fixture(t)
+      state.receiptFailures = 2
+      await start()
+      assert.equal(state.receiptFailures, 0)
+      assert.equal((await readReceipt(owner, input.requestId))?.cost, 1)
+      assert.equal(await readReceipt(randomUUID(), input.requestId), null)
+      state.lostPost = true
+      const next = await startDownload(owner, { ...input, requestId: randomUUID(), formatId: "19" })
+      await assert.rejects(
+        recordOutcome(owner, next.task.downloadId, { recordId: "42", cost: 1 }),
+        /service/
+      )
+      assert.equal(await readReceipt(owner, next.task.downloadId), null)
+      assert.equal(await charges(), 11)
+      assert.equal(state.posts, 2)
+    })
+
+    test("global rolling limit serializes contenders and opens at the oldest event's expiry", async (t) => {
+      const { advance } = await fixture(t)
+      await rateLimit("fixture", 2)
+      advance(10)
+      const attempts = await Promise.allSettled([rateLimit("fixture", 2), rateLimit("fixture", 2)])
+      assert.equal(attempts.filter((a) => a.status === "fulfilled").length, 1)
+      await assert.rejects(rateLimit("fixture", 2), { retryAfterMs: 50000 })
+      advance(50)
+      await rateLimit("fixture", 2)
+      await rateLimit("other", 2)
+    })
+
+    test("cleanup enforces TTL without losing alias tombstones, usage or outstanding costs", async (t) => {
+      const { owner, input, start, check, state, advance } = await fixture(t)
+      const alias = randomUUID()
+      await start()
+      await start(alias)
+      await check()
+      state.lostPost = true
+      await startDownload(owner, { ...input, requestId: randomUUID(), formatId: "19" })
+      await assert.rejects(readParse(randomUUID(), input.parseId), /expired/)
+      advance(1801)
+      await assert.rejects(readParse(owner, input.parseId), /expired/)
+      const secret = process.env.CRON_SECRET
+      process.env.CRON_SECRET = "test-only"
+      t.after(() => {
+        if (secret === undefined) delete process.env.CRON_SECRET
+        else process.env.CRON_SECRET = secret
+      })
+      const url = "https://example.invalid/api/cron/cleanup"
+      assert.equal((await cleanup(new Request(url))).status, 401)
+      for (let i = 0; i < 2; i++) {
+        assert.equal(
+          (await cleanup(new Request(url, { headers: { authorization: "Bearer test-only" } })))
+            .status,
+          204
+        )
+      }
+      assert.equal((await getDb().select().from(parses)).length, 0)
+      assert.equal((await getDb().select().from(tasks)).length, 0)
+      assert.equal((await getDb().select().from(rateEvents)).length, 0)
+      assert.equal((await readQuota(owner)).quota.used, 1)
+      assert.equal(await charges(), 11)
+      advance(48 * 3600)
+      const fresh = { ...media, parseId: randomUUID() }
+      await saveParse(owner, { media: fresh, url: "https://www.youtube.com/watch?v=" + videoId })
+      for (const requestId of [alias, input.requestId]) {
+        await assert.rejects(
+          startDownload(owner, { ...input, requestId, parseId: fresh.parseId }),
+          /expired/
+        )
+      }
+      assert.equal(state.posts, 2)
+    })
   }
-}
-
-test("original and alias cannot spend again after link and task cleanup", async (t) => {
-  const { owner, input, state, advance, start, check } = await fixture(t)
-  const alias = randomUUID()
-  await start()
-  assert.equal((await start(alias)).task.downloadId, input.requestId)
-  await check()
-  advance(660)
-  assert.equal((await start(alias)).task.status, "expired")
-  advance(600)
-  await assert.rejects(start(), /expired/)
-  await assert.rejects(start(alias), /expired/)
-  assert.equal(state.posts, 1)
-  assert.equal(state.charges, 1)
-  assert.equal((await readQuota(owner)).quota.used, 1)
-  assert.equal((await start(randomUUID())).reused, false)
-  assert.equal(state.posts, 2)
-})
-
-test("a MIME mismatch retains the charge and recovers only the owned record", async (t) => {
-  const { state, start, advance, check, file } = await fixture(t)
-  state.mime = "audio/mp4"
-  state.historyId = 43
-  assert.equal((await start()).task.status, "reconciling")
-  assert.equal(state.charges, 1)
-  advance(6)
-  assert.equal((await check()).task.status, "reconciling")
-  await assert.rejects(file(), /pending/)
-  state.historyId = 42
-  advance(16)
-  assert.equal((await check()).task.status, "preparing")
-  advance(4)
-  assert.equal((await check()).task.status, "ready")
-  assert.equal(state.history, 2)
-  assert.equal(state.posts, 1)
-  assert.equal(state.charges, 1)
-})
-
-test("confirmed wrong file releases the user slot but retains actual spend", async (t) => {
-  const { state, start, advance, check, file } = await fixture(t)
-  state.mime = state.historyMime = "audio/mp4"
-  await start()
-  advance(6)
-  const result = await check()
-  assert.equal(result.task.status, "failed")
-  assert.equal(result.quota.remaining, 3)
-  await assert.rejects(file())
-  assert.equal(state.charges, 1)
-})
-
-test("transient storage faults and lost replies retry writes only", async (t) => {
-  const { state, start, check } = await fixture(t)
-  state.writeFailures = 1
-  state.lostReply = true
-  state.settlementTimeout = true
-  assert.equal((await start()).task.status, "preparing")
-  assert.equal((await check()).quota.used, 1)
-  assert.equal(state.posts, 1)
-  assert.equal(state.charges, 1)
-})
-
-test("receipt recovers a paid creation after exhausting account writes", async (t) => {
-  const { state, start, check, advance } = await fixture(t)
-  state.writeFailures = 3
-  await assert.rejects(start(), /unknown/)
-  assert.equal((await start()).reused, true)
-  advance(36)
-  assert.equal((await check()).task.status, "preparing")
-  advance(6)
-  assert.equal((await check()).quota.used, 1)
-  assert.equal(state.history, 1)
-  assert.equal(state.posts, 1)
-  assert.equal(state.charges, 1)
-})
-
-test("discounted gateway charge wins and a conflict remains auditable", async (t) => {
-  const { state, owner, start } = await fixture(t)
-  state.body = 10
-  const warnings = t.mock.method(console, "warn", () => {})
-  await start()
-  const [task] = (await readAccount(owner)).tasks
-  assert.equal(state.charges, 1)
-  assert.equal(task.cost, 1)
-  assert.equal(task.reported, 10)
-  assert.ok(warnings.mock.calls.some((c) => String(c.arguments[0]).includes("billing mismatch")))
-})
-
-test("malformed fee header uses validated body, never a zero from coercion", async (t) => {
-  const { state, start } = await fixture(t)
-  state.header = ""
-  state.body = 3
-  await start()
-  assert.equal(state.charges, 3)
-})
-
-test("VIP settlement is idempotent and reserves the full maximum at the boundary", async (t) => {
-  const { owner, state, input } = await fixture(t)
-  process.env.LUMOX_DAILY_CREDITS = "10"
-  const key = await reserveBudget()
-  await Promise.all([1, 1, 1].map((cost) => settleBudget(key, owner, input.requestId, cost)))
-  assert.equal(state.charges, 1)
-  await assert.rejects(reserveBudget(), /service/)
-  process.env.LUMOX_DAILY_CREDITS = "11"
-  const attempts = await Promise.allSettled([reserveBudget(), reserveBudget()])
-  assert.equal(attempts.filter((r) => r.status === "fulfilled").length, 1)
-  assert.equal(state.charges, 11)
-})
+)
