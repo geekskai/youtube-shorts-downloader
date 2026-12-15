@@ -2,7 +2,7 @@ import { and, eq, or, sql } from "drizzle-orm"
 import { z } from "zod"
 import { adjustments, budgets, operations, tasks } from "../db/schema"
 import { MediaError } from "./errors"
-import { dbMillis, lock, storage } from "./store"
+import { dbMillis, lock, pendingTask, storage } from "./store"
 
 const uuid = z.string().uuid()
 export const evidence = z
@@ -81,8 +81,9 @@ export async function resolveUnsettled(input: unknown) {
           recordId,
           cost: finalCost,
           netCost: finalCost,
-          review: false,
-          nextCheck: null,
+          // Manual first settlement also leaves independent history recovery due.
+          review: row.deferredFee !== null,
+          nextCheck: row.deferredFee !== null ? dbMillis : null,
         })
         .where(where)
       await tx
@@ -108,13 +109,7 @@ export async function resolveUnsettled(input: unknown) {
           .set({
             data: sql`(${tasks.data} - 'file') || '{"status":"failed","error":"retry"}'::jsonb`,
           })
-          .where(
-            and(
-              eq(tasks.owner, owner),
-              eq(tasks.taskId, taskId),
-              sql`${tasks.data}->>'status' in ('creating','reconciling','preparing')`
-            )
-          )
+          .where(and(eq(tasks.owner, owner), eq(tasks.taskId, taskId), pendingTask))
       }
       return recordId === null ? "released" : "settled"
     })
@@ -148,6 +143,7 @@ export async function listCostReviews(
         header: operations.headerCost,
         body: operations.bodyCost,
         history: operations.historyCost,
+        deferredFee: operations.deferredFee,
         initial: operations.cost,
         net: operations.netCost,
         reserved: operations.reserved,

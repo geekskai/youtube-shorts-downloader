@@ -21,6 +21,8 @@ const day = (ms: number) => new Date(ms).toISOString().slice(0, 10)
 // Read wall time after acquiring locks. Transaction start time may precede
 // another worker's release of the very slot being claimed.
 export const dbMillis = sql<number>`floor(extract(epoch from clock_timestamp()) * 1000)::bigint`
+// Only a live, unconfirmed task can consume or release a free reservation.
+export const pendingTask = sql`${tasks.data}->>'status' in ('creating','preparing','reconciling')`
 async function databaseNow(db: Database | Transaction) {
   const result = await db.execute(sql`select ${dbMillis} as ms`)
   return Number(result.rows[0].ms)
@@ -137,8 +139,14 @@ async function snapshot(
   const [row] = await db
     .select({
       used: sql<number>`coalesce((select used from ${usage} where owner=${owner} and quota_day=${today}),0)`,
-      recent: sql<Task[] | null>`(select jsonb_agg(data order by expires_at) from ${tasks}
-      where owner=${owner} and expires_at > ${id ? now - LINK_TTL_MS : now})`,
+      // The provider veto commits before the task copy. Even if that copy
+      // failed, neither a late probe nor a new reservation may ignore it.
+      recent: sql<Task[] | null>`(select jsonb_agg(
+        case when ${pendingTask} and ${operations.deliveryError} is not null
+          then (data - 'file') || jsonb_build_object('status','failed','error',${operations.deliveryError})
+          else data end order by expires_at)
+        from ${tasks} left join ${operations} using (owner,task_id)
+        where owner=${owner} and expires_at > ${id ? now - LINK_TTL_MS : now})`,
       original: sql<
         string | null
       >`(select task_id from ${requests} where owner=${owner} and request_id=${id ?? null})`,
@@ -206,9 +214,7 @@ export async function atomic<T>(
             and(
               eq(tasks.owner, owner),
               eq(tasks.taskId, original.id),
-              settling
-                ? sql`${tasks.expiresAt} > ${dbMillis} and ${tasks.data}->>'status' in ('creating','preparing','reconciling')`
-                : undefined
+              settling ? and(gt(tasks.expiresAt, dbMillis), pendingTask) : undefined
             )
           )
           .returning({ id: tasks.taskId })

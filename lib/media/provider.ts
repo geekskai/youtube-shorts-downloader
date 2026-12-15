@@ -3,7 +3,7 @@ import { adjustments, budgets, operations, tasks } from "../db/schema"
 import { MediaError } from "./errors"
 import type { Format } from "./formats"
 import { findRecord, matchesFormat } from "./lumox"
-import { dbMillis, lock, rateLimit, storage } from "./store"
+import { dbMillis, lock, pendingTask, rateLimit, storage } from "./store"
 
 export type ProviderReceipt = {
   recordId: string
@@ -156,11 +156,68 @@ export async function retryWrite<T>(stage: string, write: () => Promise<T>): Pro
 
 // Both paths have already matched the record, video, resource and quality.
 // A missing MIME is inconclusive. A known mismatch vetoes a positive probe.
-export function deliveryFailure(item: { status: number; mime?: string | null }, format: Format) {
+function deliveryFailure(item: { status: number; mime?: string | null }, format: Format) {
   if (item.status === 2) return "retry"
   if (item.status === 1 && item.mime && !matchesFormat(item.mime, format)) {
     return "invalid_format"
   }
+}
+
+// Persist the veto under the same lock as confirmReady, independently of
+// the short-lived task copy. Never reverse an already committed ready debit.
+export async function guardDelivery(
+  owner: string,
+  id: string,
+  recordId: string,
+  item: { status: number; mime?: string | null }
+) {
+  const live = and(
+    eq(tasks.owner, owner),
+    eq(tasks.taskId, id),
+    gt(tasks.expiresAt, dbMillis),
+    pendingTask
+  )
+  const failure = await retryWrite("delivery veto", () =>
+    storage("delivery veto", (db) =>
+      db.transaction(async (tx) => {
+        await lock(tx, "owner:" + owner)
+        const [task] = await tx.select({ data: tasks.data }).from(tasks).where(live)
+        if (!task) return
+        const reason = deliveryFailure(item, task.data.choice.format)
+        if (!reason) return
+        const [veto] = await tx
+          .update(operations)
+          .set({ deliveryError: sql`coalesce(${operations.deliveryError},${reason})` })
+          .where(and(key(owner, id), eq(operations.recordId, recordId)))
+          .returning({ reason: operations.deliveryError })
+        if (!veto?.reason) throw new MediaError("conflict", 409)
+        return veto.reason
+      })
+    )
+  )
+  if (!failure) return
+  try {
+    await retryWrite("reject file", () =>
+      storage("reject file", (db) =>
+        db.transaction(async (tx) => {
+          await lock(tx, "owner:" + owner)
+          await tx
+            .update(tasks)
+            .set({
+              data: sql`(${tasks.data} - 'file') || jsonb_build_object('status','failed','error',${failure}::text)`,
+            })
+            .where(live)
+        })
+      )
+    )
+  } catch (error: unknown) {
+    // All snapshots apply the durable veto, even after this cache write fails.
+    console.warn("[media] rejected file pending cleanup", {
+      id,
+      reason: error instanceof Error ? error.name : "unknown",
+    })
+  }
+  return failure
 }
 
 // Keep the first unresolved discrepancy until an operator closes the review.
@@ -186,17 +243,25 @@ export async function saveHistoryCost(owner: string, id: string, recordId: strin
     // the scanner must still find this receipt after task expiry.
     await retryWrite("schedule history recovery", () =>
       storage("queue history recovery", (db) =>
-        db.update(operations).set({ review: true, nextCheck: dbMillis }).where(where)
+        db
+          .update(operations)
+          .set({
+            review: true,
+            deferredFee: sql`coalesce(${operations.deferredFee},${cost})`,
+            nextCheck: dbMillis,
+          })
+          .where(where)
       )
     )
     await storage("retain disputed amount", (db) =>
       db
         .update(operations)
-        .set({ historyCost: cost })
+        .set({ historyCost: operations.deferredFee })
         .where(
           and(
             where,
             eq(operations.review, true),
+            sql`${operations.deferredFee} is not null`,
             sql`(${operations.historyCost} is null or ${operations.historyCost} = coalesce(${operations.netCost},${operations.cost}))`
           )
         )
@@ -215,30 +280,38 @@ async function recordHistoryCost(owner: string, id: string, recordId: string, co
       const [row] = await tx.select().from(operations).where(where).for("update")
       if (!row || row.recordId !== recordId || row.send !== "accepted")
         throw new MediaError("conflict", 409)
+      // A failed write may have left the first observation in the retry
+      // queue only. A later zero must never silently replace that charge.
+      const first = row.deferredFee ?? cost
       if (row.cost !== null) {
-        // Repeated history must not reopen a review already closed by an operator.
-        if (row.historyCost === cost || openDispute(row)) return
-        const mismatch = cost !== (row.netCost ?? row.cost)
+        const booked = row.netCost ?? row.cost
+        const observed = first !== booked ? first : cost
+        // Keep unresolved evidence and do not reopen a manually closed case.
+        if (row.historyCost === observed || openDispute(row)) {
+          if (row.deferredFee !== null)
+            await tx.update(operations).set({ deferredFee: null }).where(where)
+          return
+        }
+        const mismatch = observed !== booked
         if (mismatch) console.warn("[media] history differs from booked cost", { id })
         await tx
           .update(operations)
-          .set({ historyCost: cost, review: row.review || mismatch })
+          .set({ historyCost: observed, deferredFee: null, review: row.review || mismatch })
           .where(where)
         return
       }
-      const conflict = [row.headerCost, row.bodyCost].some(
-        (value) => value !== null && value !== cost
+      const initial = row.historyCost ?? first
+      const conflict = [row.headerCost, row.bodyCost, first, cost].some(
+        (value) => value !== null && value !== initial
       )
       if (conflict) console.warn("[media] conflicting history cost", { id })
       await tx
         .update(operations)
         .set({
-          historyCost: row.historyCost ?? cost,
-          cost,
-          review:
-            conflict ||
-            cost > row.reserved ||
-            (row.historyCost !== null && row.historyCost !== cost),
+          historyCost: first !== initial ? first : cost,
+          deferredFee: null,
+          cost: initial,
+          review: conflict || initial > row.reserved,
           status: "settlement_pending",
           nextCheck: dbMillis,
         })
@@ -269,7 +342,8 @@ export async function settlePending(owner: string, id: string) {
         .set({
           status: "settled",
           netCost: operations.cost,
-          nextCheck: null,
+          // Settling the POST does not finish a separately queued history read.
+          nextCheck: sql`case when ${operations.deferredFee} is not null then ${dbMillis} end`,
         })
         .where(and(key(owner, id), eq(operations.status, "settlement_pending")))
         .returning()
@@ -400,30 +474,15 @@ async function reconcileOne(row: typeof operations.$inferSelect, timeoutMs: numb
     row.historyPage,
     timeoutMs
   )
-  if (match && [1, 2].includes(match.status)) {
-    // Commit rejection under the same owner lock as confirmReady. A stale
-    // probe may return afterwards, but cannot publish a rejected file.
-    await storage("check delivery", (db) =>
-      db.transaction(async (tx) => {
-        await lock(tx, "owner:" + owner)
-        const live = and(
-          eq(tasks.owner, owner),
-          eq(tasks.taskId, taskId),
-          gt(tasks.expiresAt, dbMillis),
-          sql`${tasks.data}->>'status' in ('creating','preparing','reconciling')`
-        )
-        const [task] = await tx.select({ data: tasks.data }).from(tasks).where(live)
-        if (!task) return
-        const failure = deliveryFailure(match, task.data.choice.format)
-        if (!failure) return
-        await tx
-          .update(tasks)
-          .set({
-            data: { ...task.data, file: undefined, status: "failed", error: failure },
-          })
-          .where(live)
-      })
-    )
+  const final = match && [1, 2].includes(match.status) ? match : undefined
+  const fee = final?.credits
+  if (final) {
+    // A delivery persistence error must not prevent retaining the fee.
+    try {
+      await guardDelivery(owner, taskId, recordId, final)
+    } finally {
+      if (fee !== undefined) await saveHistoryCost(owner, taskId, recordId, fee)
+    }
   }
   if (nextPage !== row.historyPage) {
     await storage("advance history scan", (db) =>
@@ -440,14 +499,10 @@ async function reconcileOne(row: typeof operations.$inferSelect, timeoutMs: numb
     )
   }
   if (settled) {
-    const fee = match && [1, 2].includes(match.status) ? match.credits : undefined
-    if (fee !== undefined) {
-      await saveHistoryCost(owner, taskId, recordId, fee)
-    }
     // A deferred fee needs another scan even after cleanup. Ordinary live
     // deliveries are selected independently on each scheduled run.
     const lease = claimed.lease
-    if (lease !== null && (fee !== undefined || row.nextCheck === null || !row.review)) {
+    if (lease !== null) {
       await storage("finish delivery scan", (db) =>
         db
           .update(operations)
@@ -456,18 +511,18 @@ async function reconcileOne(row: typeof operations.$inferSelect, timeoutMs: numb
             and(
               key(owner, taskId),
               eq(operations.status, "settled"),
-              eq(operations.nextCheck, lease)
+              eq(operations.nextCheck, lease),
+              isNull(operations.deferredFee)
             )
           )
       )
     }
     return fee !== undefined
   }
-  if (match?.credits == null || !validCost(match.credits) || ![1, 2].includes(match.status)) {
+  if (fee === undefined) {
     console.warn("[media] cost still requires verification", { taskId })
     return false
   }
-  await saveHistoryCost(owner, taskId, recordId, match.credits)
   return settlePending(owner, taskId)
 }
 
@@ -488,64 +543,75 @@ export async function reconcileDownloads() {
   )
   // After a browser closes, live holds still need a failure check. Start
   // from short-lived tasks instead of scanning the entire settled ledger.
-  if (due.length < 50) {
-    const deliveries = await storage("list pending deliveries", (db) =>
-      db
-        .select({ operation: operations })
-        .from(tasks)
-        .innerJoin(
-          operations,
-          and(eq(tasks.owner, operations.owner), eq(tasks.taskId, operations.taskId))
+  // Reserve both slots and wall time for live files even with a full cost
+  // backlog. When costs are quiet, deliveries can use the remaining slots.
+  const deliveryLimit = Math.max(10, 50 - due.length)
+  const deliveries = await storage("list pending deliveries", (db) =>
+    db
+      .select({ operation: operations })
+      .from(tasks)
+      .innerJoin(
+        operations,
+        and(eq(tasks.owner, operations.owner), eq(tasks.taskId, operations.taskId))
+      )
+      .where(
+        and(
+          gt(tasks.expiresAt, dbMillis),
+          pendingTask,
+          isNull(operations.deliveryError),
+          sql`(${tasks.data}->>'requestedAt')::bigint <= ${dbMillis} - 30000`,
+          eq(operations.status, "settled"),
+          isNull(operations.nextCheck)
         )
-        .where(
-          and(
-            gt(tasks.expiresAt, dbMillis),
-            sql`${tasks.data}->>'status' in ('creating','preparing','reconciling')`,
-            sql`(${tasks.data}->>'requestedAt')::bigint <= ${dbMillis} - 30000`,
-            eq(operations.status, "settled"),
-            isNull(operations.nextCheck)
-          )
-        )
-        .orderBy(tasks.expiresAt)
-        .limit(50 - due.length)
-    )
-    due.push(...deliveries.map((item) => item.operation))
-  }
+      )
+      .orderBy(tasks.expiresAt)
+      .limit(deliveryLimit)
+  )
   let completed = 0,
     failed = 0,
     scanned = 0
   // A history call may use most of the function time. Unvisited rows stay
   // due for the next scan; do not hold a transaction over an upstream lookup.
   const deadline = Date.now() + 24000
-  for (const row of due) {
-    if (Date.now() >= deadline) break
-    scanned++
-    try {
-      if (await reconcileOne(row, Math.max(1, Math.min(10000, deadline - Date.now())))) completed++
-    } catch (error: unknown) {
-      failed++
-      // A poison row must not occupy the first page forever. Only postpone
-      // the unchanged attempt; concurrent settlements keep their final state.
-      const originalCheck = row.nextCheck
-      if (originalCheck !== null) {
-        await storage("defer failed scan", (db) =>
-          db
-            .update(operations)
-            .set({ review: true, nextCheck: sql`${dbMillis} + 900000` })
-            .where(
-              and(
-                key(row.owner, row.taskId),
-                eq(operations.status, row.status),
-                eq(operations.nextCheck, originalCheck)
+  async function scanBatch(rows: typeof due, until: number) {
+    for (const row of rows) {
+      if (scanned >= 50 || Date.now() >= until) break
+      scanned++
+      try {
+        if (await reconcileOne(row, Math.max(1, Math.min(10000, until - Date.now())))) completed++
+      } catch (error: unknown) {
+        failed++
+        // A poison row must not occupy the first page forever. Only postpone
+        // the unchanged attempt; concurrent settlements keep their final state.
+        const originalCheck = row.nextCheck
+        if (originalCheck !== null) {
+          await storage("defer failed scan", (db) =>
+            db
+              .update(operations)
+              .set({ review: true, nextCheck: sql`${dbMillis} + 900000` })
+              .where(
+                and(
+                  key(row.owner, row.taskId),
+                  eq(operations.status, row.status),
+                  // A recovery enqueue can share this millisecond with the
+                  // original receipt. Never postpone its independent retry.
+                  isNull(operations.deferredFee),
+                  eq(operations.nextCheck, originalCheck)
+                )
               )
-            )
-        )
+          )
+        }
+        console.error("[media] reconciliation deferred", {
+          taskId: row.taskId,
+          reason: error instanceof Error ? error.name : "unknown",
+        })
       }
-      console.error("[media] reconciliation deferred", {
-        taskId: row.taskId,
-        reason: error instanceof Error ? error.name : "unknown",
-      })
     }
   }
+  await scanBatch(
+    deliveries.map((item) => item.operation),
+    due.length ? deadline - 16000 : deadline
+  )
+  await scanBatch(due, deadline)
   return { scanned, completed, failed }
 }

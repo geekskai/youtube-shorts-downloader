@@ -18,7 +18,7 @@ import {
   releaseCreation,
   recordOutcome,
   saveHistoryCost,
-  deliveryFailure,
+  guardDelivery,
   retryWrite,
   flagUnverified,
   settlePending,
@@ -299,18 +299,22 @@ async function reconcile(owner: string, t: Task): Promise<Update> {
   )
   const update: Update = { historyPage: nextPage }
   if (!item || ![1, 2].includes(item.status)) return update
-  if (item.credits !== undefined) {
-    try {
-      await saveHistoryCost(owner, t.id, t.recordId, item.credits)
-      await trySettlement(owner, t.id)
-    } catch (error: unknown) {
-      console.warn("[media] history accounting deferred", {
-        id: t.id,
-        reason: error instanceof Error ? error.name : "unknown",
-      })
+  let failure
+  try {
+    failure = await guardDelivery(owner, t.id, t.recordId, item)
+  } finally {
+    if (item.credits !== undefined) {
+      try {
+        await saveHistoryCost(owner, t.id, t.recordId, item.credits)
+        await trySettlement(owner, t.id)
+      } catch (error: unknown) {
+        console.warn("[media] history accounting deferred", {
+          id: t.id,
+          reason: error instanceof Error ? error.name : "unknown",
+        })
+      }
     }
   }
-  const failure = deliveryFailure(item, t.choice.format)
   if (failure) {
     return { ...update, status: "failed", error: failure, file: undefined }
   }
@@ -328,10 +332,14 @@ export async function checkTask(owner: string, id: string) {
     }
     // A negative probe carries no failure reason. Check the exact history
     // at most every 30 s, sharing the lease with concurrent tabs.
-    const historyDue = t.status === "preparing" && now >= (t.nextHistory ?? t.createdAt + 30000)
+    // An unfinished scan resumes at the probe retry deadline. Waiting for
+    // the ordinary 30s interval could let a positive probe skip a veto.
+    const continuing = (t.historyPage ?? 1) > 1
+    const historyDue =
+      t.status === "preparing" && (continuing || now >= (t.nextHistory ?? t.createdAt + 30000))
     if (historyDue) t.nextHistory = now + 30000
     t.nextCheck = now + (t.status === "reconciling" || historyDue ? 32000 : 10000)
-    return { work: t, historyDue }
+    return { work: t, historyDue, continuing }
   })
   if (lookup.response) {
     const { task } = lookup.response
@@ -355,11 +363,16 @@ export async function checkTask(owner: string, id: string) {
     } else if (original.recordId) {
       // With no fee, check for a definitive failure independently of the
       // probe. Missing history or accounting outages cannot veto a valid URL.
-      const checkFirst = lookup.historyDue && original.cost === undefined
+      const checkFirst = lookup.historyDue && (original.cost === undefined || lookup.continuing)
       if (checkFirst) {
         try {
           update = await reconcile(owner, original)
         } catch (error: unknown) {
+          if (
+            lookup.continuing ||
+            (error instanceof MediaError && ["service", "conflict"].includes(error.code))
+          )
+            throw error
           console.warn(
             "[media] history unavailable",
             error instanceof Error ? error.name : "unknown"
@@ -369,7 +382,9 @@ export async function checkTask(owner: string, id: string) {
       if (update.status !== "failed") {
         await rateLimit("free", 500)
         try {
-          ready = await probe(original.recordId)
+          const available = await probe(original.recordId)
+          // Only a full batch with more pages outstanding delays delivery.
+          ready = available && (update.historyPage ?? 1) === 1
         } catch (error: unknown) {
           if (!lookup.historyDue || (error instanceof MediaError && error.retryAfterMs)) throw error
           console.warn(
