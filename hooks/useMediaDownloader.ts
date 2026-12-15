@@ -45,7 +45,7 @@ export function useMediaDownloader(entry: Entry) {
   const [url, setUrl] = useState("")
   const [media, setMedia] = useState<ParsedMedia>()
   const [type, setType] = useState<MediaType>(initialType)
-  const [format, setFormat] = useState<Format>()
+  const [format, updateFormat] = useState<Format>()
   const [parseStarted, setParseStarted] = useState(0)
   const [failure, setFailure] = useState<Failure>()
   // A successful quota refresh after reconnect cannot resolve a lost task.
@@ -56,6 +56,18 @@ export function useMediaDownloader(entry: Entry) {
   const [activated, setActivated] = useState(false)
   // A user task response supersedes older background reads, including errors.
   const quotaVersion = useRef(0)
+  // A late quota snapshot may still list a file already rejected with 410.
+  // Download IDs are never recycled, even when a format is regenerated.
+  const invalidIds = useRef(new Set<string>())
+  const invalidate = useCallback((id: string) => {
+    invalidIds.current.add(id)
+    setKnown((items) => items.filter((item) => item.downloadId !== id))
+  }, [])
+  const renewal = useRef<AbortController | null>(null)
+  function setFormat(next: Format | undefined) {
+    renewal.current?.abort()
+    updateFormat(next)
+  }
   const parsing = useRef<AbortController | null>(null)
   // A successful status response also restores the quota after a lost POST.
   // Do not leave the disconnected banner covering a task that is already active again.
@@ -75,7 +87,9 @@ export function useMediaDownloader(entry: Entry) {
         const snapshot = await loadQuota(signal)
         if (version !== quotaVersion.current) return
         updateTaskQuota(snapshot.quota)
-        setKnown(snapshot.tasks)
+        const tasks = snapshot.tasks.filter((t) => !invalidIds.current.has(t.downloadId))
+        setKnown(tasks)
+        return { quota: snapshot.quota, tasks }
       } catch (error: unknown) {
         if (version !== quotaVersion.current || signal?.aborted) {
           errorCode(error, "quota")
@@ -94,17 +108,17 @@ export function useMediaDownloader(entry: Entry) {
   // response may advance its own task but must not restore an older balance.
   const beginQuotaRead = useCallback(() => {
     const version = ++quotaVersion.current
-    return (value: Quota, status: TaskView["status"]) => {
+    return async (value: Quota, status: TaskView["status"]) => {
       if (version === quotaVersion.current) {
         updateTaskQuota(value)
       } else if (status === "failed" || status === "ready" || status === "expired") {
         // A newer GET may have read the hold while this probe was still in flight.
         // Terminal tasks stop polling, so read once more after their commit.
-        void refresh().catch((error: unknown) => setFailure(errorCode(error, "quota")))
+        await refresh().catch((error: unknown) => setFailure(errorCode(error, "quota")))
       }
     }
   }, [refresh, updateTaskQuota])
-  const job = useDownloadTask(storageKey, beginQuotaRead)
+  const job = useDownloadTask(storageKey, beginQuotaRead, invalidate)
   const { show, clear } = job
 
   function selectType(value: MediaType, source = media) {
@@ -232,6 +246,7 @@ export function useMediaDownloader(entry: Entry) {
     void init()
     return () => {
       disposed = true
+      renewal.current?.abort()
       parsing.current?.abort()
     }
   }, [storageKey, attempt, refresh])
@@ -289,31 +304,58 @@ export function useMediaDownloader(entry: Entry) {
   }, [quota?.remaining, quota?.pending])
 
   function back() {
+    renewal.current?.abort()
     clear()
     void refresh().catch((e: unknown) => setFailure(errorCode(e, "quota")))
   }
-  const reusable = known.find(
-    (t) =>
+  function matchesSelection(t: TaskView) {
+    return (
       t.videoId === media?.videoId &&
       t.format.type === type &&
       t.format.id === format?.id &&
+      t.status !== "expired" &&
+      t.status !== "failed" &&
       t.expiresAt > Date.now()
-  )
-  // Resolves after opening an existing task or submitting once and refreshing quota.
+    )
+  }
+  const reusable = known.find(matchesSelection)
+
+  // Regeneration is explicit. Re-read the shared quota first, reuse a newer
+  // task if another tab created it, and abandon the action on navigation.
   async function start() {
-    if (!media || !format) return
+    if (!media || !format || renewal.current) return
     setFailure(undefined)
     track("download_clicked", { type, format: format.extension, quality: format.quality })
-    if (reusable) {
-      if (reusable.expiresAt <= Date.now()) {
+    let existing = reusable
+    let remaining = quota?.remaining
+    if (job.expired && job.task) {
+      const controller = new AbortController()
+      renewal.current = controller
+      invalidate(job.task.downloadId)
+      try {
+        // Keep the normal quota request timeout. Navigation revokes permission
+        // to submit, even when an in-flight quota response is still usable.
+        const fresh = await refresh()
+        if (!fresh || controller.signal.aborted) return
+        existing = fresh.tasks.find(matchesSelection)
+        remaining = fresh.quota.remaining
+      } catch (error: unknown) {
+        setFailure(errorCode(error, "quota"))
+        return
+      } finally {
+        renewal.current = null
+      }
+    }
+    if (existing) {
+      if (existing.expiresAt <= Date.now()) {
         await refresh().catch((e: unknown) => setFailure(errorCode(e, "quota")))
         return
       }
       track("download_task_reused")
-      show(reusable, "reuse")
+      show(existing, "reuse")
       return
     }
-    if (!quota?.remaining) return
+    if (!remaining) return
     await job.start(media, format)
     await refresh().catch((e: unknown) => setFailure(errorCode(e, "quota")))
   }

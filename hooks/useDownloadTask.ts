@@ -14,7 +14,8 @@ import { errorCode, request, savedTask, retryDelay } from "@/components/download
 
 export function useDownloadTask(
   key: string,
-  beginQuotaRead: () => (q: Quota, status: TaskView["status"]) => void
+  beginQuotaRead: () => (q: Quota, status: TaskView["status"]) => Promise<void>,
+  invalidate: (id: string) => void
 ) {
   const [task, setTask] = useState<TaskView>()
   const [file, setFile] = useState("")
@@ -77,23 +78,29 @@ export function useDownloadTask(
   }, [task, retryAt])
 
   // Resolve the URL before the click so native saving and sharing keep the user's gesture.
-  const loadFile = useCallback(async (id: string) => {
-    try {
-      const response = await request<{ url: string }>("downloads/" + id + "/file")
-      if (active.current !== id) return
-      setFile(response.url)
-      setFailure(undefined)
-    } catch (error: unknown) {
-      const code = errorCode(error, "file")
-      if (active.current !== id) return
-      if (code === "expired") {
-        setFile("")
-        setTask((previous) => (previous ? { ...previous, status: "expired" } : undefined))
-        return
+  const loadFile = useCallback(
+    async (id: string) => {
+      try {
+        const response = await request<{ url: string }>("downloads/" + id + "/file")
+        if (active.current !== id) return
+        setFile(response.url)
+        setFailure(undefined)
+      } catch (error: unknown) {
+        const code = errorCode(error, "file")
+        // A definitive expiry also invalidates the formats panel if the user
+        // left this task while the signed address was loading.
+        if (code === "expired") invalidate(id)
+        if (active.current !== id) return
+        if (code === "expired") {
+          setFile("")
+          setTask((previous) => (previous ? { ...previous, status: "expired" } : undefined))
+          return
+        }
+        setFailure(code)
       }
-      setFailure(code)
-    }
-  }, [])
+    },
+    [invalidate]
+  )
 
   useEffect(() => {
     if (task?.status === "ready" && task.expiresAt > Date.now()) void loadFile(task.downloadId)
@@ -107,15 +114,20 @@ export function useDownloadTask(
       setChecking(true)
       try {
         const response = await request<TaskResponse>("downloads/" + id)
-        if (active.current !== id) return
         const next = response.task
+        // Back detaches the UI, not the reservation. A terminal response
+        // can release a slot after the formats panel already read its quota.
+        if (active.current !== id) {
+          if (["failed", "ready", "expired"].includes(next.status))
+            await onQuota(response.quota, next.status)
+          return
+        }
         // A lost creation response may have reused another request's task.
         if (next.downloadId !== id) {
           active.current = next.downloadId
           savedTask(key, next.downloadId)
           if (savedTask(pauseKey) === id) savedTask(pauseKey, next.downloadId)
         }
-        onQuota(response.quota, response.task.status)
         setNow(Date.now())
         setTask(next)
         setFailure(next.error)
@@ -124,6 +136,7 @@ export function useDownloadTask(
         setRetryAt(
           Date.now() + Math.max(next.retryAfterMs, backoff, next.status === "creating" ? 3000 : 0)
         )
+        await onQuota(response.quota, next.status)
       } catch (error: unknown) {
         const code = errorCode(error, "status")
         if (active.current !== id) return
@@ -214,7 +227,7 @@ export function useDownloadTask(
   // One explicit user action creates one request. If the response is lost, inspect the
   // same request ID; a gateway error may hide an accepted charge.
   async function start(media: ParsedMedia, format: Format) {
-    if (action.current || Date.now() < retryAt) return
+    if (action.current || (!expired && Date.now() < retryAt)) return
     action.current = true
     const onQuota = beginQuotaRead()
     const requestId = crypto.randomUUID()
@@ -245,7 +258,7 @@ export function useDownloadTask(
       }
       // A user may have stopped waiting while the creation POST was still in flight.
       show(response.task, "response")
-      onQuota(response.quota, response.task.status)
+      await onQuota(response.quota, response.task.status)
     } catch (error: unknown) {
       const code = errorCode(error, "create")
       if (active.current !== requestId) return
@@ -288,7 +301,11 @@ export function useDownloadTask(
       savedTask(pauseKey, active.current)
       setPaused(true)
     },
-    checkAgain: () => task && check(task.downloadId),
+    // Resolves after the status GET and any required quota refresh. It
+    // does not restart polling or create another provider request.
+    checkAgain: async () => {
+      if (task) await check(task.downloadId)
+    },
     refreshFile: () => task && loadFile(task.downloadId),
   }
 }
