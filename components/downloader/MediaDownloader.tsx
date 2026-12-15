@@ -46,7 +46,9 @@ function Options({ model, primary }: { model: Model; primary: string }) {
   const choices = compactFormats(items, format)
   const target = type === "audio" ? "MP3" : model.entry === "webm" ? "WebM" : "MP4"
   const remaining = quota?.remaining ?? 0
-  const label = downloadLabel(job.retryIn, !!reusable, !!format)
+  // A creation cooldown must not prevent opening a valid task.
+  const retryIn = reusable ? 0 : job.retryIn
+  const label = downloadLabel(retryIn, !!reusable, !!format)
   const enabled = format && !media.isLive && !tooLarge(format) && (remaining > 0 || reusable)
   return (
     <>
@@ -93,7 +95,7 @@ function Options({ model, primary }: { model: Model; primary: string }) {
                 disabled={!!model.lockedUntil}
                 onClick={() => void model.parse(model.url)}
               >
-                {t("recheck")}
+                {model.parseRetryIn ? t("retryIn", { seconds: model.parseRetryIn }) : t("recheck")}
               </button>
             </div>
           ) : !format ? (
@@ -137,13 +139,13 @@ function Options({ model, primary }: { model: Model; primary: string }) {
         <>
           <button
             type="button"
-            disabled={!enabled || job.retryIn > 0}
+            disabled={!enabled || retryIn > 0}
             className={primary}
             onClick={() => void model.start()}
           >
             <Download size={18} aria-hidden />
             {t(label, {
-              seconds: job.retryIn,
+              seconds: retryIn,
               format: format?.extension.toUpperCase() ?? "",
               quality: format?.quality ?? "",
             })}
@@ -158,11 +160,12 @@ function Options({ model, primary }: { model: Model; primary: string }) {
 }
 
 const resolutionLabels: Record<string, string> = {
-  "2160p": "4K",
-  "1440p": "2K",
-  "1080p": "Full HD",
-  "720p": "HD",
-  "480p": "SD",
+  "2160p": "ultraHd",
+  "1440p": "quadHd",
+  "1080p": "fullHd",
+  "720p": "hd",
+  "480p": "sd",
+  "360p": "dataSaver",
 }
 
 function FormatRow({
@@ -177,8 +180,9 @@ function FormatRow({
   const t = useTranslations("MediaDownloader")
   const disabled = tooLarge(item)
   const label =
-    item.type === "video" &&
-    (item.quality === "360p" ? t("dataSaver") : resolutionLabels[item.quality])
+    item.type === "video" && Object.hasOwn(resolutionLabels, item.quality)
+      ? t(resolutionLabels[item.quality])
+      : null
   return (
     <label
       className={
@@ -320,7 +324,7 @@ export default function MediaDownloader({ entry }: { entry: Entry }) {
           {!task &&
             (url ? (
               <button
-                className={button + " bg-slate-800"}
+                className={button + " min-w-12 shrink-0 bg-slate-800"}
                 aria-label={t("clear")}
                 type="button"
                 onClick={() => {
@@ -348,7 +352,7 @@ export default function MediaDownloader({ entry }: { entry: Entry }) {
             {!initialized && (
               <LoaderCircle aria-hidden size={17} className="motion-safe:animate-spin" />
             )}
-            {t("options")}
+            {model.parseRetryIn ? t("retryIn", { seconds: model.parseRetryIn }) : t("options")}
           </button>
         )}
       </form>
@@ -473,7 +477,7 @@ export default function MediaDownloader({ entry }: { entry: Entry }) {
           {t("errors." + failure)}
         </p>
       )}
-      {model.canRetryRead && (
+      {model.canRetryRead && !model.lockedUntil && (
         <button type="button" className={button + " w-full bg-slate-800"} onClick={model.retryRead}>
           {t("retry")}
         </button>

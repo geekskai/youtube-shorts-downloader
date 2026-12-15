@@ -159,7 +159,11 @@ export function SaveFile({
           <>
             {transfer && (
               <div className="space-y-2">
-                <ProgressBar label={t("receiving")} percent={transfer.percent} />
+                {file ? (
+                  <p role="status">{t("received")}</p>
+                ) : (
+                  <ProgressBar label={t("receiving")} percent={transfer.percent} />
+                )}
                 <p className="text-xs tabular-nums">
                   {transfer.percent !== undefined && transfer.percent + "% · "}
                   {formatBytes(transfer.loaded)}

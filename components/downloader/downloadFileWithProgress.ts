@@ -20,7 +20,10 @@ export async function downloadFileWithProgress(
   const response = await fetch(url, { signal, credentials: "omit", referrerPolicy: "no-referrer" })
   const mime = response.headers.get("content-type")?.toLowerCase().split(";")[0].trim()
   const length = Number(response.headers.get("content-length"))
-  const total = length > 0 && !response.headers.get("content-encoding") ? length : undefined
+  const total =
+    Number.isSafeInteger(length) && length > 0 && !response.headers.get("content-encoding")
+      ? length
+      : undefined
   if (
     response.status !== 200 ||
     !response.body ||
@@ -67,6 +70,7 @@ export async function downloadFileWithProgress(
   const blob = new Blob(chunks, { type: mime })
   const start = await blob.slice(0, 64).text()
   if (/^\s*(?:<|\{|\[)/.test(start)) throw new MediaError("invalid_file")
-  onProgress({ loaded, total, percent: 100 })
+  // EOF confirms receipt, but cannot supply a missing byte denominator.
+  onProgress({ loaded, total, percent: total ? 100 : undefined })
   return blob
 }
