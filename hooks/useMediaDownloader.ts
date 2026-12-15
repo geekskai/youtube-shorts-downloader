@@ -52,6 +52,7 @@ export function useMediaDownloader(entry: Entry) {
   // Keep its retry action until the user retries or changes the input.
   const [restoreFailure, setRestoreFailure] = useState<Failure>()
   const [lockedUntil, setLockedUntil] = useState(0)
+  const [parseRetryIn, setParseRetryIn] = useState(0)
   const [initialized, setInitialized] = useState(false)
   const [activated, setActivated] = useState(false)
   // A user task response supersedes older background reads, including errors.
@@ -295,7 +296,20 @@ export function useMediaDownloader(entry: Entry) {
 
   useEffect(() => {
     if (!lockedUntil) return
-    const timer = setTimeout(() => setLockedUntil(0), Math.max(0, lockedUntil - Date.now()))
+    // Background timers may be delayed. Count from the server deadline
+    // and only unlock the button, never automatically resubmit a URL.
+    let timer: ReturnType<typeof setTimeout>
+    function tick() {
+      const left = Math.max(0, lockedUntil - Date.now())
+      setParseRetryIn(Math.ceil(left / 1000))
+      if (!left) {
+        setLockedUntil(0)
+        setFailure((value) => (value === "busy" ? undefined : value))
+        return
+      }
+      timer = setTimeout(tick, left % 1000 || 1000)
+    }
+    tick()
     return () => clearTimeout(timer)
   }, [lockedUntil])
 
@@ -370,6 +384,7 @@ export function useMediaDownloader(entry: Entry) {
     initialized,
     retryRead,
     lockedUntil,
+    parseRetryIn,
     job,
     reusable,
     canRetryRead:
