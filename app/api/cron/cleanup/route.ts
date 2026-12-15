@@ -1,3 +1,4 @@
+import { reportPreviousDay } from "@/lib/media/monitor"
 import { cleanExpiredMedia } from "@/lib/media/store"
 
 export const runtime = "nodejs"
@@ -11,7 +12,9 @@ export async function GET(request: Request) {
     return new Response(null, { status: 401 })
   }
   try {
+    // Report from permanent ledger data, even after temporary files expire.
     await cleanExpiredMedia()
+    await reportPreviousDay()
     return new Response(null, { status: 204 })
   } catch (error: unknown) {
     console.error("[media] cleanup failed", error instanceof Error ? error.name : "unknown")
