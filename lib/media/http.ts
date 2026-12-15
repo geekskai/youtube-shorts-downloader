@@ -62,7 +62,11 @@ export async function api(
     )
       throw new MediaError("restricted", 403)
     const session = identity(req)
-    if (!session && !bootstrap) throw new MediaError("conflict", 409)
+    // Tabs without shared storage cannot serialize first visits. An existing-only
+    // quota read must never replace the cookie or initialize a second ledger.
+    if (!session && (!bootstrap || req.headers.get("x-media-existing") === "1")) {
+      throw new MediaError("conflict", 409)
+    }
     const owner = session ?? randomUUID()
     // The tag cannot authenticate a request. It prevents an old tab from
     // charging a different ledger if the HttpOnly cookie has been replaced.
@@ -73,6 +77,8 @@ export async function api(
     const response = json(result)
     if (bootstrap) response.headers.set("x-media-session", tag)
     if (!session) {
+      // A Set-Cookie response is not proof the browser accepted this identity.
+      response.headers.set("x-media-created", "1")
       response.cookies.set(cookieName, owner + "." + signature(owner), {
         httpOnly: true,
         secure: process.env.NODE_ENV === "production" || req.nextUrl.protocol === "https:",

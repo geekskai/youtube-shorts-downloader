@@ -2,35 +2,29 @@ import {
   IncompleteRecord,
   createFile,
   probe,
-  records,
+  findRecord,
+  DeclinedCreation,
+  UnverifiedCreation,
   validFile,
   matchesFormat,
   type Selection,
 } from "./lumox"
 import { MediaError, type Failure } from "./errors"
 import { tooLarge, type ParsedMedia, type MediaType } from "./formats"
+import { DAILY_LIMIT, LINK_TTL_MS, pollingDelay, type TaskStatus, type TaskView } from "./task"
+import { atomic, readAccount, readParse, rateLimit, recoverReservation } from "./store"
 import {
-  DAILY_LIMIT,
-  LINK_TTL_MS,
-  pollingDelay,
-  type TaskStatus,
-  type TaskView,
-  type TaskResponse,
-} from "./task"
-import {
-  atomic,
-  readAccount,
-  readParse,
-  rateLimit,
-  reserveBudget,
-  settleBudget,
+  claimDispatch,
+  releaseCreation,
+  recordOutcome,
+  recordHistoryCost,
+  flagUnverified,
+  settlePending,
   readReceipt,
-  saveReceipt,
-  RECEIPT_SECONDS,
   type ProviderReceipt,
-} from "./store"
+} from "./provider"
 
-type Task = {
+export type Task = {
   id: string
   choice: Selection
   media: ParsedMedia
@@ -40,21 +34,23 @@ type Task = {
   expiresAt: number
   status: TaskStatus
   nextCheck: number
+  nextHistory?: number
+  historyPage?: number
   file?: string
   recordId?: string
   cost?: number
   reported?: number
-  budgetKey?: string
   error?: Failure
 }
 
 export type Account = {
   tasks: Task[]
   used: Record<string, number>
-  requests?: Record<string, { taskId: string; until: number }>
+  requests?: Record<string, { taskId: string }>
 }
 const day = (time: number) => new Date(time).toISOString().slice(0, 10)
-const active = (t: Task, now: number) => t.status !== "failed" && t.expiresAt > now
+const active = (t: Task, now: number) =>
+  t.status !== "expired" && t.status !== "failed" && t.expiresAt > now
 const pending = (t: Task, now: number) => active(t, now) && t.status !== "ready"
 
 export function quota(account: Account, now: number) {
@@ -91,7 +87,7 @@ function getTask(account: Account, id: string) {
   return task
 }
 
-// Pure transition, safe to repeat under optimistic concurrency. Never make a billable call here.
+// Pure transition, safe to repeat under the owner lock. Never make a billable call here.
 export function reserve(
   account: Account,
   choice: Selection,
@@ -100,11 +96,11 @@ export function reserve(
   now: number
 ) {
   // Map both the first request and every reuse to the original task in the
-  // same CAS. A forgotten file must return 410, never authorize a second POST.
+  // same transaction. A forgotten file must return 410, never authorize a second POST.
   const requests = (account.requests ??= {})
   const existing = requests[id] ? getTask(account, id) : account.tasks.find((t) => t.id === id)
   function remember(taskId: string) {
-    requests[id] ??= { taskId, until: now + RECEIPT_SECONDS * 1000 }
+    requests[id] ??= { taskId }
   }
   const same = (t: Task) =>
     t.choice.videoId === choice.videoId &&
@@ -162,142 +158,203 @@ export async function startDownload(owner: string, input: CreateInput) {
     type: input.type === "audio" ? "audio" : media.kind,
     format,
   }
-  const reserved = await atomic(owner, (account, now) =>
-    reserve(account, choice, media, input.requestId, now)
-  )
+  // PostgreSQL canonicalizes UUIDs. Store the same casing in the task snapshot.
+  const id = input.requestId.toLowerCase()
+  let reserved: ReturnType<typeof reserve>
+  try {
+    reserved = await atomic(owner, id, (account, now) => reserve(account, choice, media, id, now))
+  } catch (error: unknown) {
+    if (!(error instanceof MediaError) || error.code !== "service") throw error
+    const account = await recoverReservation(owner, id)
+    if (!account.requests?.[id]) throw error
+    // Inspect a committed request only. Its unsent intent can be safely
+    // cancelled by reconciliation; a possible send must never be repeated.
+    return reserve(account, choice, media, id, account.now)
+  }
   if (reserved.reused) return reserved
 
-  // Only the winner of the reservation may contact the provider. Keep all POSTs outside CAS retries.
-  let budgetKey: string | undefined
+  // The transaction committed the dispatch intent, free slot and provider budget.
+  // Only this caller may send the POST, even if the response never arrives.
+  if (!(await claimDispatch(owner, id))) throw new MediaError("conflict", 409)
   let result: Awaited<ReturnType<typeof createFile>>
   try {
-    await rateLimit("create", 20)
-    budgetKey = await reserveBudget()
     result = await createFile(choice)
   } catch (error: unknown) {
-    if (error instanceof IncompleteRecord && budgetKey) {
-      return persistCreation(owner, input.requestId, {
+    if (error instanceof IncompleteRecord) {
+      return persistCreation(owner, id, {
         recordId: error.recordId,
-        cost: error.cost,
+        // A zero header contradicted by a positive body on a failed request
+        // is not a verified refusal. Retain both values for exact lookup.
+        cost:
+          error.rejected && error.cost === 0 && error.reported !== undefined
+            ? undefined
+            : error.cost,
         reported: error.reported,
-        budgetKey,
+        headerCost: error.headerCost,
+        bodyCost: error.bodyCost,
+        review: error.rejected,
       })
     }
-    const reason = error instanceof MediaError ? error : new MediaError("unknown", 502)
-    const unknown = reason.code === "unknown"
-    const state = await atomic(owner, (account, now) => {
-      const t = getTask(account, input.requestId)
-      t.status = unknown ? "reconciling" : "failed"
-      t.error = reason.code
-      t.nextCheck = now + 5000
-      t.budgetKey = budgetKey
-      return { task: view(t, now), quota: quota(account, now), reused: false }
-    })
-    if (unknown) {
-      console.warn("[media] creation awaits reconciliation")
-      return state
+    // A transport failure is not proof of a refund. Preserve its budget hold.
+    if (error instanceof DeclinedCreation) {
+      await retryWrite("declined creation", () => releaseCreation(owner, id, true))
+      throw error
     }
-    if (budgetKey) await settleBudget(budgetKey, owner, input.requestId, 0)
-    throw error
+    // Once the POST may have left the process, even a database outage must
+    // preserve the recovery handle. Retry local writes only.
+    try {
+      if (error instanceof UnverifiedCreation) {
+        await retryWrite("unverified fee", () =>
+          flagUnverified(owner, id, error.headerCost, error.bodyCost)
+        )
+      }
+      console.warn("[media] creation awaits reconciliation", { id })
+      return await retryWrite("ambiguous creation", () =>
+        atomic(owner, id, (account, now) => {
+          const t = getTask(account, id)
+          if (pending(t, now)) {
+            t.status = "reconciling"
+            t.error = "unknown"
+            t.nextCheck = now + 5000
+          }
+          return { task: view(t, now), quota: quota(account, now), reused: false }
+        })
+      )
+    } catch (writeError: unknown) {
+      console.error("[media] unresolved dispatch", {
+        id,
+        reason: writeError instanceof Error ? writeError.name : "unknown",
+      })
+      throw new MediaError("unknown", 502)
+    }
   }
   const { url, ...proof } = result
-  return persistCreation(owner, input.requestId, { ...proof, budgetKey }, url)
+  return persistCreation(owner, id, proof, url)
 }
 
-// Only the storage steps may retry. Write a compact recovery receipt first,
-// then publish the file and settle the original reservation independently.
-async function persistCreation(owner: string, id: string, receipt: ProviderReceipt, url?: string) {
-  const acceptedAt = Date.now()
-  let saved = false
-  for (let attempt = 1; attempt <= 3; attempt++) {
+// Storage-only retries. Both receipt settlement and publication are idempotent.
+async function retryWrite<T>(stage: string, write: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
     try {
-      await saveReceipt(owner, id, receipt)
-      saved = true
-      break
+      return await write()
     } catch (error: unknown) {
-      console.warn("[media] receipt write failed", {
+      console.warn("[media] persistence failed", {
+        stage,
         attempt,
         reason: error instanceof Error ? error.name : "unknown",
       })
+      if (attempt >= 3 || (error instanceof MediaError && error.code === "conflict")) throw error
+      await new Promise((resolve) => setTimeout(resolve, attempt * 50))
     }
   }
-  let state: TaskResponse | undefined
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      state = await atomic(owner, (account, now) => {
+}
+
+// A valid receipt can outlive the file and the browser. Leave the operation
+// pending after bounded retries; status checks and Cron use the same CAS.
+async function trySettlement(owner: string, id: string) {
+  try {
+    await retryWrite("settlement", () => settlePending(owner, id))
+  } catch (error: unknown) {
+    console.warn("[media] settlement deferred", {
+      id,
+      reason: error instanceof Error ? error.name : "unknown",
+    })
+  }
+}
+
+async function persistCreation(owner: string, id: string, receipt: ProviderReceipt, url?: string) {
+  try {
+    // Commit the trusted record and settlement intent before publishing a URL.
+    // An interrupted publication is recoverable from that receipt alone.
+    await retryWrite("receipt", () => recordOutcome(owner, id, receipt))
+    if (receipt.cost !== undefined) await trySettlement(owner, id)
+    return await retryWrite("task", () =>
+      atomic(owner, id, (account, now) => {
         const t = getTask(account, id)
-        // An earlier write may have succeeded despite a lost Redis reply. Never
-        // roll an already probed task back to preparing or extend its lifetime.
         if (pending(t, now) && !t.recordId) {
           Object.assign(t, receipt)
           t.file = url
           t.status = url ? "preparing" : "reconciling"
-          t.createdAt = acceptedAt
+          // A validated URL is usable even if price confirmation is delayed.
+          if (url && receipt.cost === undefined) t.nextHistory = now + 5000
+          t.createdAt = now
           t.nextCheck = url ? 0 : now + 5000
         }
         return { task: view(t, now), quota: quota(account, now), reused: false }
       })
-      break
+    )
+  } catch (error: unknown) {
+    console.error("[media] recovery required", {
+      id,
+      recordId: receipt.recordId,
+      cost: receipt.cost,
+      reason: error instanceof Error ? error.name : "unknown",
+    })
+    throw new MediaError("unknown", 502)
+  }
+}
+
+type Update = Partial<
+  Pick<Task, "status" | "recordId" | "file" | "cost" | "reported" | "error" | "historyPage">
+>
+
+// Match all ownership fields before using either the delivery result or cost.
+// Failure to post an accounting entry must not mask a failed or usable file.
+async function reconcile(owner: string, t: Task): Promise<Update> {
+  if (!t.recordId) return {}
+  const { item, nextPage } = await findRecord(
+    {
+      recordId: t.recordId,
+      videoId: t.choice.videoId,
+      resourceType: t.choice.type,
+      formatId: t.choice.format.id,
+    },
+    () => rateLimit("free", 500),
+    t.historyPage
+  )
+  const update: Update = { historyPage: nextPage }
+  if (!item || ![1, 2].includes(item.status)) return update
+  if (item.credits !== undefined) {
+    try {
+      await recordHistoryCost(owner, t.id, t.recordId, item.credits)
+      await trySettlement(owner, t.id)
     } catch (error: unknown) {
-      console.warn("[media] charged task write failed", {
-        attempt,
+      console.warn("[media] history accounting deferred", {
+        id: t.id,
         reason: error instanceof Error ? error.name : "unknown",
       })
     }
   }
-  if (!saved && !state) {
-    console.error("[media] manual recovery required", {
-      id,
-      recordId: receipt.recordId,
-      cost: receipt.cost,
-    })
-    throw new MediaError("unknown", 502)
-  }
-  if (receipt.cost !== undefined) await settleBudget(receipt.budgetKey, owner, id, receipt.cost)
-  if (!state) throw new MediaError("unknown", 502)
-  return state
-}
-
-type Update = Partial<
-  Pick<Task, "status" | "recordId" | "file" | "cost" | "reported" | "budgetKey" | "error">
->
-
-// Records belong to a shared Lumox account. Neither timestamp nor video alone proves ownership.
-async function reconcile(t: Task): Promise<Update> {
-  if (!t.recordId) return {}
-  const list = await records(t.choice.videoId)
-  const item = list.find(
-    (r) =>
-      r.id === t.recordId &&
-      r.resource_type === t.choice.type &&
-      r.quality_id === t.choice.format.id
-  )
-  if (!item) return {}
-  const cost = t.cost ?? item.credits ?? undefined
-  if (item.status === 2) return { status: "failed", error: "retry", cost: cost ?? 0 }
-  if (item.status !== 1) return {}
+  if (item.status === 2) return { ...update, status: "failed", error: "retry", file: undefined }
   if (item.mime && !matchesFormat(item.mime, t.choice.format)) {
-    // History confirms an unusable file. Release the user's hold, but keep
-    // the provider charge for loss accounting and never expose the wrong URL.
-    console.warn("[media] unusable paid format", { recordId: t.recordId, cost })
-    return { status: "failed", error: "invalid_format", cost }
+    console.warn("[media] unusable paid format", { recordId: t.recordId })
+    return { ...update, status: "failed", error: "invalid_format", file: undefined }
   }
-  if (!item.file_url || !validFile(item.file_url) || !item.mime) return { cost }
-  return { status: "preparing", file: item.file_url, cost, error: undefined }
+  if (!item.file_url || !validFile(item.file_url) || !item.mime) return update
+  return { ...update, status: "preparing", file: item.file_url, error: undefined }
 }
 
 export async function checkTask(owner: string, id: string) {
   // One short lease covers the network timeout. Other tabs only read the cached state.
-  const lookup = await atomic(owner, (account, now) => {
+  const lookup = await atomic(owner, id, (account, now) => {
     const t = getTask(account, id)
     if (t.status === "creating" && now - t.requestedAt >= 35_000) t.status = "reconciling"
     if (!pending(t, now) || t.status === "creating" || t.nextCheck > now) {
       return { response: { task: view(t, now), quota: quota(account, now) } }
     }
-    t.nextCheck = now + (t.status === "reconciling" ? 32000 : 10000)
-    return { work: t }
+    // A negative probe carries no failure reason. Check the exact history
+    // at most every 30 s, sharing the lease with concurrent tabs.
+    const historyDue = t.status === "preparing" && now >= (t.nextHistory ?? t.createdAt + 30000)
+    if (historyDue) t.nextHistory = now + 30000
+    t.nextCheck = now + (t.status === "reconciling" || historyDue ? 32000 : 10000)
+    return { work: t, historyDue }
   })
-  if (lookup.response) return lookup.response
+  if (lookup.response) {
+    const { task } = lookup.response
+    if (["ready", "failed", "expired"].includes(task.status))
+      await trySettlement(owner, task.downloadId)
+    return lookup.response
+  }
   const original = lookup.work
   let update: Update = {}
   let ready = false
@@ -309,23 +366,43 @@ export async function checkTask(owner: string, id: string) {
       const receipt = original.recordId ? null : await readReceipt(owner, original.id)
       const source = receipt ? { ...original, ...receipt } : original
       if (source.recordId) {
-        await rateLimit("free", 500)
-        update = { ...receipt, ...(await reconcile(source)) }
-        if (source.budgetKey && update.cost !== undefined) {
-          await settleBudget(source.budgetKey, owner, original.id, update.cost)
-        }
+        update = { ...receipt, ...(await reconcile(owner, source)) }
       }
     } else if (original.recordId) {
-      await rateLimit("free", 500)
-      ready = await probe(original.recordId)
+      // With no fee, check for a definitive failure independently of the
+      // probe. Missing history or accounting outages cannot veto a valid URL.
+      const checkFirst = lookup.historyDue && original.cost === undefined
+      if (checkFirst) {
+        try {
+          update = await reconcile(owner, original)
+        } catch (error: unknown) {
+          console.warn(
+            "[media] history unavailable",
+            error instanceof Error ? error.name : "unknown"
+          )
+        }
+      }
+      if (update.status !== "failed") {
+        await rateLimit("free", 500)
+        try {
+          ready = await probe(original.recordId)
+        } catch (error: unknown) {
+          if (!lookup.historyDue || (error instanceof MediaError && error.retryAfterMs)) throw error
+          console.warn(
+            "[media] probe unavailable, checking record",
+            error instanceof Error ? error.name : "unknown"
+          )
+        }
+        if (!ready && lookup.historyDue && !checkFirst) update = await reconcile(owner, original)
+      }
     }
   } catch (error: unknown) {
     const reason = error instanceof MediaError ? error : new MediaError("retry", 502)
     retry = reason.retryAfterMs || 3000
-    update.error = reason.code
+    update = { error: reason.code }
     console.warn("[media] task check deferred", reason.code)
   }
-  return atomic(owner, (account, now) => {
+  return atomic(owner, id, (account, now) => {
     const t = getTask(account, id)
     if (pending(t, now) && t.nextCheck === original.nextCheck && t.status === original.status) {
       delete t.error
@@ -339,24 +416,23 @@ export async function checkTask(owner: string, id: string) {
 }
 
 export async function readQuota(owner: string) {
-  // Refreshing at expiry also clears stale links and records unresolved provider spend.
-  return atomic(owner, (account, now) => {
-    const tasks = account.tasks.filter((t) => active(t, now)).map((t) => view(t, now))
-    return { quota: quota(account, now), tasks }
-  })
+  const account = await readAccount(owner)
+  const now = account.now
+  const tasks = account.tasks.filter((t) => active(t, now)).map((t) => view(t, now))
+  return { quota: quota(account, now), tasks }
 }
 
 export async function restore(owner: string, id: string) {
-  const account = await readAccount(owner)
+  const account = await readAccount(owner, id)
   const t = getTask(account, id)
-  const now = Date.now()
+  const now = account.now
   return { task: view(t, now), quota: quota(account, now), media: t.media }
 }
 
 export async function getFile(owner: string, id: string) {
-  const account = await readAccount(owner)
+  const account = await readAccount(owner, id)
   const t = getTask(account, id)
-  if (!active(t, Date.now())) throw new MediaError("expired", 410)
+  if (!active(t, account.now)) throw new MediaError("expired", 410)
   if (t.status !== "ready" || !t.file) throw new MediaError("pending", 409)
   return { url: t.file, expiresAt: t.expiresAt }
 }

@@ -93,13 +93,13 @@ function billedCredits(header: string | null, body: unknown) {
   if (!valid(gatewayCost)) return { credits_cost: reported }
   if (reported !== undefined && reported !== gatewayCost) {
     console.warn("[media] billing mismatch", { gatewayCost, reported })
-    return { credits_cost: gatewayCost, reported }
+    return { credits_cost: gatewayCost, reported, headerCost: gatewayCost, bodyCost: reported }
   }
-  return { credits_cost: gatewayCost }
+  return { credits_cost: gatewayCost, headerCost: gatewayCost, bodyCost: reported }
 }
 
 // No automatic POST retries. A dropped response may already represent a charged creation.
-async function call(path: string, body?: object): Promise<unknown> {
+async function call(path: string, body?: object, signal?: AbortSignal): Promise<unknown> {
   const token = process.env.LUMOX_API_KEY?.trim()
   if (!token) throw new MediaError("service", 503)
   const endpoint = path.split(/[/?]/)[0]
@@ -110,25 +110,50 @@ async function call(path: string, body?: object): Promise<unknown> {
       redirect: "error",
       headers: { "x-lumoxtools-apikey": token, "Content-Type": "application/json" },
       body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(path.endsWith("/probe") ? 8000 : 30000),
+      signal: signal ?? AbortSignal.timeout(path.endsWith("/probe") ? 8000 : 30000),
     })
-    const result = await response.json()
-    if (!response.ok || result?.code !== 200 || result.data == null) {
-      const code = Number(result?.code)
+    const header = response.headers.get("x-lumox-cost")
+    const result = await response.json().catch((error: unknown) => {
+      if (!body) throw error
+      // A malformed body cannot invalidate a fee visible on the response.
+      throw new UnverifiedCreation(billedCredits(header, undefined).credits_cost)
+    })
+    const rejected = !response.ok || result?.code !== 200 || result.data == null
+    const code = Number.isInteger(result?.code) ? result.code : undefined
+    if (rejected) {
       console.error("[media] Lumox rejected request", { endpoint, code, status: response.status })
-      throw lumoxError(code, Number(response.headers.get("retry-after")) * 1000)
+      if (!body) throw lumoxError(code, Number(response.headers.get("retry-after")) * 1000)
     }
     if (body) {
+      const billing = billedCredits(header, result?.data?.credits_cost)
+      // Public error categories only describe the UI. Only explicit zero-cost
+      // refusals without a receipt are safe to release after a POST.
+      if (
+        rejected &&
+        billing.credits_cost === 0 &&
+        billing.reported === undefined &&
+        result?.data?.record_id == null &&
+        [40001, 40404, 40401, 40403, 42900].includes(code)
+      ) {
+        const reason = lumoxError(code, Number(response.headers.get("retry-after")) * 1000)
+        throw new DeclinedCreation(reason.code, reason.status, reason.retryAfterMs)
+      }
       const balance = response.headers.get("x-lumox-balance")
-      const billing = billedCredits(response.headers.get("x-lumox-cost"), result.data.credits_cost)
-      console.info("[media] creation accepted", {
+      console.info("[media] creation response", {
         cost: billing.credits_cost,
         requestId: response.headers.get("x-lumox-request-id"),
       })
       if (balance !== null && Number(balance) < Number(process.env.LUMOX_LOW_BALANCE ?? 100)) {
         console.warn("[media] Lumox balance below warning threshold")
       }
-      return { ...result.data, ...billing }
+      return {
+        ...result?.data,
+        rejected,
+        headerCost: undefined,
+        bodyCost: undefined,
+        reported: undefined,
+        ...billing,
+      }
     }
     return result.data
   } catch (error: unknown) {
@@ -159,12 +184,15 @@ const fileUrl = z
     return url.protocol === "https:" && !url.username && !url.password
   })
 const created = z.object({
+  rejected: z.boolean(),
   record_id: recordId,
   video_id: mediaId,
   quality_id: id,
   type: z.enum(["short", "video", "audio"]),
   credits_cost: z.number().optional(),
   reported: z.number().optional(),
+  headerCost: z.number().optional(),
+  bodyCost: z.number().optional(),
   file: z.unknown(),
   mime: z.unknown(),
 })
@@ -176,12 +204,28 @@ export type Selection = {
   format: Format
 }
 
+export class DeclinedCreation extends MediaError {}
+
+// Amounts without a matched video, type and format are evidence for a human,
+// never authorization to bind a shared account's record to this user.
+export class UnverifiedCreation extends MediaError {
+  constructor(
+    readonly headerCost?: number,
+    readonly bodyCost?: number
+  ) {
+    super("unknown", 502)
+  }
+}
+
 // A partially populated response may still provide proof of the record's ownership.
 export class IncompleteRecord extends MediaError {
   constructor(
     readonly recordId: string,
     readonly cost?: number,
-    readonly reported?: number
+    readonly reported?: number,
+    readonly headerCost?: number,
+    readonly bodyCost?: number,
+    readonly rejected = false
   ) {
     super("unknown", 502)
   }
@@ -199,30 +243,50 @@ export async function createFile(choice: Selection) {
     quality_id: choice.format.id,
   })
   const result = created.safeParse(data)
-  if (!result.success) throw new MediaError("unknown", 502)
-  const file = result.data
   if (
-    file.video_id !== choice.videoId ||
-    file.quality_id !== choice.format.id ||
-    file.type !== choice.type
+    !result.success ||
+    result.data.video_id !== choice.videoId ||
+    result.data.quality_id !== choice.format.id ||
+    result.data.type !== choice.type
   ) {
-    throw new MediaError("unknown", 502)
+    const fees = z
+      .object({
+        headerCost: z.number().optional(),
+        bodyCost: z.number().optional(),
+        credits_cost: z.number().optional(),
+      })
+      .parse(data)
+    throw new UnverifiedCreation(
+      fees.headerCost,
+      fees.headerCost === undefined ? fees.credits_cost : fees.bodyCost
+    )
   }
+  const file = result.data
   // Ownership and delivery are separate. An unusable file still has a paid
   // record, which is the only safe way to recover it on a shared account.
   const url = fileUrl.safeParse(file.file)
   if (
+    file.rejected ||
     !url.success ||
     typeof file.mime !== "string" ||
-    !matchesFormat(file.mime, choice.format) ||
-    file.credits_cost === undefined
+    !matchesFormat(file.mime, choice.format)
   ) {
-    throw new IncompleteRecord(file.record_id, file.credits_cost, file.reported)
+    throw new IncompleteRecord(
+      file.record_id,
+      file.credits_cost,
+      file.reported,
+      file.headerCost,
+      file.bodyCost,
+      file.rejected
+    )
   }
   return {
     recordId: file.record_id,
     url: url.data,
     cost: file.credits_cost,
+    ...(file.headerCost === undefined
+      ? {}
+      : { headerCost: file.headerCost, bodyCost: file.bodyCost }),
     ...(file.reported === undefined ? {} : { reported: file.reported }),
   }
 }
@@ -243,17 +307,48 @@ const historyRow = z.object({
   mime: z.string().nullish(),
   file_url: z.string().nullish(),
   status: z.number(),
-  credits: z.number().nullish(),
+  // A malformed amount is not a reason to ignore a confirmed delivery failure.
+  credits: z.number().int().safe().nonnegative().optional().catch(undefined),
 })
 
-// The token owns records for all users. Never return the list to a browser.
-export async function records(videoId: string) {
-  const data = await call(
-    "records?" + new URLSearchParams({ video_id: videoId, page: "1", size: "20" })
-  )
-  const parsed = z.object({ list: z.array(historyRow) }).safeParse(data)
-  if (!parsed.success) throw new MediaError("retry", 502)
-  return parsed.data.list.filter((item) => item.video_id === videoId)
+// One time budget across pages. Invalid unrelated rows must not block an
+// exact owner-scoped match. Missing records remain unresolved, never refunded.
+export async function findRecord(
+  target: { recordId: string; videoId: string; resourceType: string; formatId: string },
+  takeSlot: () => Promise<void>,
+  startPage = 1,
+  timeoutMs = 15000
+) {
+  const signal = AbortSignal.timeout(timeoutMs)
+  const size = 20
+  for (let page = startPage; page < startPage + 3; page++) {
+    signal.throwIfAborted()
+    await takeSlot()
+    const query = new URLSearchParams({
+      video_id: target.videoId,
+      page: String(page),
+      size: String(size),
+    })
+    const data = await call("records?" + query, undefined, signal)
+    const parsed = z.object({ list: z.array(z.unknown()) }).safeParse(data)
+    if (!parsed.success) throw new MediaError("retry", 502)
+    for (const raw of parsed.data.list) {
+      const row = historyRow.safeParse(raw)
+      if (!row.success) continue
+      const item = row.data
+      if (
+        item.id === target.recordId &&
+        item.video_id === target.videoId &&
+        item.resource_type === target.resourceType &&
+        item.quality_id === target.formatId
+      )
+        return { item, nextPage: 1 }
+    }
+    if (parsed.data.list.length < size) return { nextPage: 1 }
+  }
+  // Advance only after three complete pages. A short page restarts the next
+  // scan from the newest records, including records added during this pass.
+  return { nextPage: startPage + 3 }
 }
 export function validFile(value: unknown) {
   return fileUrl.safeParse(value).success
