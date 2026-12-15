@@ -1,5 +1,6 @@
+import { observeProvider, recordParse } from "./monitor"
 import { z } from "zod"
-import { MediaError, lumoxError } from "./errors"
+import { MediaError, lumoxError, isAccountError } from "./errors"
 import { canonicalUrl, extensions, type Format, type Media, type MediaType } from "./formats"
 
 const gateway = "https://api.lumoxtools.com/api/v1/apps/youtube-downloader/"
@@ -113,16 +114,20 @@ async function call(path: string, body?: object, signal?: AbortSignal): Promise<
       signal: signal ?? AbortSignal.timeout(path.endsWith("/probe") ? 8000 : 30000),
     })
     const header = response.headers.get("x-lumox-cost")
-    const result = await response.json().catch((error: unknown) => {
+    const balance = response.headers.get("x-lumox-balance")
+    const delay = Number(response.headers.get("retry-after")) * 1000
+    const result = await response.json().catch(async (error: unknown) => {
+      await observeProvider(undefined, balance, delay)
       if (!body) throw error
       // A malformed body cannot invalidate a fee visible on the response.
       throw new UnverifiedCreation(billedCredits(header, undefined).credits_cost)
     })
     const rejected = !response.ok || result?.code !== 200 || result.data == null
     const code = Number.isInteger(result?.code) ? result.code : undefined
+    await observeProvider(rejected ? code : undefined, balance, delay)
     if (rejected) {
       console.error("[media] Lumox rejected request", { endpoint, code, status: response.status })
-      if (!body) throw lumoxError(code, Number(response.headers.get("retry-after")) * 1000)
+      if (!body) throw lumoxError(code, delay)
     }
     if (body) {
       const billing = billedCredits(header, result?.data?.credits_cost)
@@ -133,12 +138,12 @@ async function call(path: string, body?: object, signal?: AbortSignal): Promise<
         billing.credits_cost === 0 &&
         billing.reported === undefined &&
         result?.data?.record_id == null &&
-        [40001, 40404, 40401, 40403, 42900].includes(code)
+        ([40001, 40404, 40401, 40403, 42900].includes(code) || isAccountError(code))
       ) {
-        const reason = lumoxError(code, Number(response.headers.get("retry-after")) * 1000)
+        const reason = lumoxError(code, delay)
+        if (reason.code === "service") throw new DeclinedCreation("paused", 503)
         throw new DeclinedCreation(reason.code, reason.status, reason.retryAfterMs)
       }
-      const balance = response.headers.get("x-lumox-balance")
       console.info("[media] creation response", {
         cost: billing.credits_cost,
         requestId: response.headers.get("x-lumox-request-id"),
@@ -170,9 +175,15 @@ async function call(path: string, body?: object, signal?: AbortSignal): Promise<
 export async function parseMedia(input: string) {
   const canonical = canonicalUrl(input)
   if (!canonical) throw new MediaError("invalid_url")
-  const data = await call("video/info?" + new URLSearchParams({ url: canonical.url }))
-  const media = normalizeMedia(data, canonical.videoId)
-  return { url: canonical.url, media }
+  let success = false
+  try {
+    const data = await call("video/info?" + new URLSearchParams({ url: canonical.url }))
+    const media = normalizeMedia(data, canonical.videoId)
+    success = true
+    return { url: canonical.url, media }
+  } finally {
+    await recordParse(success)
+  }
 }
 
 const recordId = id.pipe(z.string().regex(/^\d+$/))

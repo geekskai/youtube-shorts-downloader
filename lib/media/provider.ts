@@ -1,5 +1,5 @@
 import { and, desc, eq, gt, isNull, lte, sql } from "drizzle-orm"
-import { adjustments, budgets, operations, tasks } from "../db/schema"
+import { adjustments, budgets, operations, pauses, tasks } from "../db/schema"
 import { MediaError } from "./errors"
 import type { Format } from "./formats"
 import { findRecord, matchesFormat } from "./lumox"
@@ -29,7 +29,9 @@ export async function claimDispatch(owner: string, id: string) {
           key(owner, id),
           eq(operations.send, "reserved"),
           eq(operations.status, "reserved"),
-          gt(operations.nextCheck, dbMillis)
+          gt(operations.nextCheck, dbMillis),
+          // A different worker may have paused dispatch after reservation.
+          sql`not exists (select 1 from ${pauses} where until_ms > ${dbMillis})`
         )
       )
       .returning({ taskId: operations.taskId })

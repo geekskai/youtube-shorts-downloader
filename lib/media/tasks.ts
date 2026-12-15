@@ -177,7 +177,12 @@ export async function startDownload(owner: string, input: CreateInput) {
 
   // The transaction committed the dispatch intent, free slot and provider budget.
   // Only this caller may send the POST, even if the response never arrives.
-  if (!(await claimDispatch(owner, id))) throw new MediaError("conflict", 409)
+  if (!(await claimDispatch(owner, id))) {
+    // Cancellation compares the unsent state. A worker already sending a
+    // request keeps its reservation even if another worker loses the claim.
+    if (await releaseCreation(owner, id)) throw new MediaError("paused", 503)
+    throw new MediaError("conflict", 409)
+  }
   let result: Awaited<ReturnType<typeof createFile>>
   try {
     result = await createFile(choice)

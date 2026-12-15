@@ -48,6 +48,8 @@ export function canonicalUrl(input: string) {
   return { videoId: parsed.videoId, url: "https://www.youtube.com/" + prefix + parsed.videoId }
 }
 
+// Missing or zero bytes are not estimates. Let Lumox decide on creation
+// without an extra lookup. Only reject an explicitly oversized selection.
 export function tooLarge(format: Format) {
   return format.size !== null && format.size > MAX_FILE_BYTES
 }

@@ -4,6 +4,7 @@ import {
   budgets,
   operations,
   parses,
+  pauses,
   rateEvents,
   requests,
   tasks,
@@ -93,6 +94,14 @@ async function reserveBudget(tx: Transaction, owner: string, task: Task) {
   // during maintenance and roll back both holds before claiming a dispatch.
   if (!process.env.LUMOX_API_KEY?.trim() || process.env.DOWNLOAD_CREATION_ENABLED === "false")
     throw new MediaError("service", 503)
+  // This runs only for a new intent, after alias and live-file reuse.
+  const [pause] = await tx
+    .select({ until: pauses.until })
+    .from(pauses)
+    .where(gt(pauses.until, dbMillis))
+    .orderBy(sql`${pauses.until} desc`)
+    .limit(1)
+  if (pause) throw new MediaError("paused", 503, Math.max(1, pause.until - task.requestedAt))
   const ceiling = Number(process.env.LUMOX_MAX_CREATE_COST ?? 10)
   if (!Number.isSafeInteger(ceiling) || ceiling < 1 || ceiling > 2147483647)
     throw new MediaError("service", 503)
@@ -115,6 +124,10 @@ async function reserveBudget(tx: Transaction, owner: string, task: Task) {
     taskId: task.id,
     day: key,
     reserved: ceiling,
+    requestedAt: task.requestedAt,
+    hd:
+      task.choice.type !== "audio" &&
+      Number(/^(\d+)p/i.exec(task.choice.format.quality)?.[1]) >= 720,
     videoId: task.choice.videoId,
     resourceType: task.choice.type,
     formatId: task.choice.format.id,
@@ -232,6 +245,12 @@ export async function atomic<T>(
             })
             .returning({ used: usage.used })
           if (!debited) throw new MediaError("limit", 429)
+          // Record a sample only on the same committed transition as the
+          // debit. Replays, saves and later temporary file cleanup cannot skew it.
+          await tx
+            .update(operations)
+            .set({ readyMs: Math.max(0, now - original.createdAt) })
+            .where(and(eq(operations.owner, owner), eq(operations.taskId, original.id)))
         }
       }
       return result

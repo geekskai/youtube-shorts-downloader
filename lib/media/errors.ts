@@ -1,10 +1,11 @@
-const publicFailures = [
+export const publicFailures = [
   "invalid_url",
   "invalid_format",
   "unavailable",
   "restricted",
   "service",
   "busy",
+  "paused",
   "limit",
   "expired",
   "pending",
@@ -34,7 +35,13 @@ export class MediaError extends Error {
   }
 }
 
+// File errors and per-request throttles must not pause other visitors.
+export function isAccountError(code: number) {
+  return [40020, 40070, 40071, 40110, 50004].includes(code)
+}
+
 export function lumoxError(code: number, retryMs: number) {
+  if (isAccountError(code)) return new MediaError("service", 503)
   switch (code) {
     case 40001:
       return new MediaError("invalid_format")
@@ -52,12 +59,6 @@ export function lumoxError(code: number, retryMs: number) {
     case 50003:
     case 40072:
       return new MediaError("retry", 502)
-    case 40020:
-    case 40070:
-    case 40071:
-    case 40110:
-    case 50004:
-      return new MediaError("service", 503)
     default:
       return new MediaError("unknown", 502)
   }
