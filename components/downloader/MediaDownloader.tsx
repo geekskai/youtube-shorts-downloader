@@ -473,6 +473,11 @@ export default function MediaDownloader({ entry }: { entry: Entry }) {
           {t("errors." + failure)}
         </p>
       )}
+      {model.canRetryRead && (
+        <button type="button" className={button + " w-full bg-slate-800"} onClick={model.retryRead}>
+          {t("retry")}
+        </button>
+      )}
       <QuotaLine model={model} />
     </div>
   )

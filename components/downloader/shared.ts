@@ -1,4 +1,5 @@
-import { MediaError, isFailure, type Failure } from "@/lib/media/errors"
+import { MediaError, type Failure } from "@/lib/media/errors"
+import { readResponse } from "./responses"
 import type { Quota, TaskView } from "@/lib/media/task"
 
 export function formatBytes(bytes: number) {
@@ -35,99 +36,155 @@ export function errorCode(error: unknown, stage: Stage): Failure {
 }
 
 export type Snapshot = { quota: Quota; tasks: TaskView[] }
-let sessionTag: string | undefined
 
-// Serialize the cookie-setting response across same-origin tabs. Once the
-// tab has a tag, the server rejects a different identity before any mutation.
-export function loadQuota() {
-  const load = () => request<Snapshot>("quota")
-  if (sessionTag) return load()
-  if (navigator.locks) return navigator.locks.request("media-bootstrap", load)
-  return bootstrapWithoutLocks(load)
+// The session tag belongs to this tab. Never adopt a new identity from a
+// response to an old tab's request, even if the site's cookie has changed.
+export function createMediaClient() {
+  let sessionTag: string | undefined
+
+  function loadQuota(signal?: AbortSignal) {
+    const load = (existingOnly = false) => {
+      signal?.throwIfAborted()
+      return request<Snapshot>("quota", { existingOnly, signal })
+    }
+    if (sessionTag) return load()
+    if (navigator.locks) return navigator.locks.request("media-bootstrap", () => load())
+    return bootstrapWithoutLocks(load, signal)
+  }
+
+  async function request<T>(
+    path: string,
+    {
+      body,
+      signal,
+      existingOnly = false,
+      expectedTag,
+    }: { body?: object; signal?: AbortSignal; existingOnly?: boolean; expectedTag?: string } = {}
+  ): Promise<T> {
+    if (path === "downloads" && !sessionTag) throw new MediaError("conflict", 409)
+    const headers = new Headers()
+    const tagBeforeRequest = expectedTag ?? sessionTag
+    if (tagBeforeRequest) headers.set("x-media-session", tagBeforeRequest)
+    if (existingOnly) headers.set("x-media-existing", "1")
+    if (body) headers.set("Content-Type", "application/json")
+    let response: Response
+    try {
+      response = await fetch("/api/media/" + path, {
+        method: body ? "POST" : "GET",
+        body: body ? JSON.stringify(body) : undefined,
+        headers,
+        cache: "no-store",
+        signal: signal ?? AbortSignal.timeout(35000),
+      })
+    } catch (error: unknown) {
+      // fetch reports network failures as TypeError. Do not label unrelated
+      // application exceptions as a disconnected browser.
+      if (error instanceof TypeError) throw new MediaError("offline", 503)
+      throw error
+    }
+    const data: unknown = await response.json()
+    signal?.throwIfAborted()
+    const result = readResponse(path, response, data)
+    if (path === "quota") {
+      const tag = response.headers.get("x-media-session")
+      if (!tag || !/^[a-f0-9]{64}$/.test(tag)) throw new MediaError("invalid_response", 502)
+      if (sessionTag && tag !== sessionTag) throw new MediaError("conflict", 409)
+      if (expectedTag && tag !== expectedTag) throw new MediaError("conflict", 409)
+      // Verify the final HttpOnly cookie before publishing the tag or allowing
+      // a paid request. The confirmation GET cannot mint another identity.
+      if (response.headers.get("x-media-created") === "1") {
+        if (existingOnly) throw new MediaError("conflict", 409)
+        return request<T>("quota", { existingOnly: true, expectedTag: tag, signal })
+      }
+      sessionTag = tag
+    }
+    return result as T
+  }
+  return { loadQuota, request }
 }
 
-// Older browsers can coordinate through a short-lived storage lease. The
-// shared value contains no credential. Recheck ownership before the fetch,
-// and allow a crashed tab's lease to expire after the request timeout.
-async function bootstrapWithoutLocks(load: () => Promise<Snapshot>) {
-  const key = "media-bootstrap"
-  const wait = () => new Promise((resolve) => setTimeout(resolve, 50))
-  let storage: Storage
+export const { loadQuota, request } = createMediaClient()
+
+// A localStorage read followed by setItem lets a suspended tab overwrite an
+// active owner. IndexedDB serializes read + write for this store across tabs.
+// The lease contains no credentials, and no transaction spans a network call.
+function openBootstrapStore() {
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    const request = window.indexedDB.open("media-bootstrap", 1)
+    request.onupgradeneeded = () => request.result.createObjectStore("leases")
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(request.error)
+  })
+}
+
+function changeLease(db: IDBDatabase, id: string, expiresAt: number, release = false) {
+  return new Promise<boolean>((resolve, reject) => {
+    const tx = db.transaction("leases", "readwrite")
+    const store = tx.objectStore("leases")
+    let acquired = false
+    tx.onabort = () => reject(tx.error)
+    tx.oncomplete = () => resolve(acquired)
+    const read = store.get("quota")
+    read.onsuccess = () => {
+      try {
+        const current = read.result
+        if (release) {
+          if (current?.id === id) store.delete("quota")
+        } else if (!current || current.expiresAt <= Date.now()) {
+          store.put({ id, expiresAt }, "quota")
+          acquired = true
+        }
+      } catch (error: unknown) {
+        reject(error)
+      }
+    }
+  })
+}
+
+async function bootstrapWithoutLocks(
+  load: (existingOnly: boolean) => Promise<Snapshot>,
+  signal?: AbortSignal
+) {
+  const id = crypto.randomUUID()
+  const deadline = Date.now() + 36000
+  let db: IDBDatabase | undefined
   try {
-    if (typeof window === "undefined" || !window.localStorage) return load()
-    storage = window.localStorage
-  } catch (error: unknown) {
-    console.warn(
-      "[media] bootstrap storage unavailable",
-      error instanceof Error ? error.name : "unknown"
-    )
-    return load()
-  }
-  const until = Date.now() + 36000
-  while (Date.now() < until) {
-    const previous = storage.getItem(key)
-    if (!previous || Number(previous.split(":")[0]) <= Date.now()) {
-      const lease = Date.now() + 36000 + ":" + crypto.randomUUID()
-      storage.setItem(key, lease)
-      await wait()
-      if (storage.getItem(key) === lease) {
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted()
+      const expiresAt = Date.now() + 36000
+      try {
+        db ??= await openBootstrapStore()
+        if (!(await changeLease(db, id, expiresAt))) {
+          await new Promise((resolve) => setTimeout(resolve, 50))
+          continue
+        }
+      } catch (error: unknown) {
+        // In a restricted browser accept an already signed cookie only.
+        console.warn(
+          "[media] bootstrap storage unavailable",
+          error instanceof Error ? error.name : "unknown"
+        )
+        return load(true)
+      }
+      try {
+        // A background tab may resume after another tab obtained the lease.
+        // A cookie-setting request needs its entire timeout within our term.
+        return await load(expiresAt - Date.now() <= 35000)
+      } finally {
         try {
-          return await load()
-        } finally {
-          if (storage.getItem(key) === lease) storage.removeItem(key)
+          await changeLease(db, id, 0, true)
+        } catch (error: unknown) {
+          console.warn(
+            "[media] lease cleanup failed",
+            error instanceof Error ? error.name : "unknown"
+          )
         }
       }
     }
-    await wait()
+    throw new MediaError("timeout", 503)
+  } finally {
+    db?.close()
   }
-  throw new MediaError("timeout", 503)
-}
-
-export async function request<T>(path: string, body?: object, signal?: AbortSignal): Promise<T> {
-  const headers = new Headers()
-  if (sessionTag) headers.set("x-media-session", sessionTag)
-  if (body) headers.set("Content-Type", "application/json")
-  let response: Response
-  try {
-    response = await fetch("/api/media/" + path, {
-      method: body ? "POST" : "GET",
-      body: body ? JSON.stringify(body) : undefined,
-      headers,
-      cache: "no-store",
-      signal: signal ?? AbortSignal.timeout(35000),
-    })
-  } catch (error: unknown) {
-    // fetch reports network failures as TypeError. Do not label unrelated
-    // application exceptions as a disconnected browser.
-    if (error instanceof TypeError) throw new MediaError("offline", 503)
-    throw error
-  }
-  const result = await response.json()
-  if (!result || typeof result !== "object" || Array.isArray(result))
-    throw new MediaError("invalid_response", 502)
-  if (!response.ok) {
-    if (!isFailure(result.error)) throw new MediaError("invalid_response", 502)
-    throw new MediaError(result.error, response.status, result.retryAfterMs)
-  }
-  const invalid = new MediaError("invalid_response", 502)
-  if (
-    path === "parse" &&
-    (!result.parseId || !Array.isArray(result.videos) || !Array.isArray(result.audios))
-  )
-    throw invalid
-  if (path.endsWith("/file") && typeof result.url !== "string") throw invalid
-  if (
-    path.startsWith("downloads") &&
-    !path.endsWith("/file") &&
-    (!result.task?.downloadId || !result.quota)
-  )
-    throw invalid
-  if (path === "quota") {
-    if (!result.quota || !Array.isArray(result.tasks)) throw invalid
-    const tag = response.headers.get("x-media-session")
-    if (tag) sessionTag = tag
-  }
-  return result
 }
 
 export function retryDelay(failures: number) {
