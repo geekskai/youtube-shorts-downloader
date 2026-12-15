@@ -110,6 +110,9 @@ export const operations = pgTable(
     bodyCost: bigint("body_cost", { mode: "number" }),
     // Keep the scan position beyond the life of the downloadable file.
     historyPage: integer("history_page").default(1).notNull(),
+    // A delivery veto and an unsaved fee survive independent task/budget writes.
+    deliveryError: text("delivery_error", { enum: ["retry", "invalid_format"] }),
+    deferredFee: bigint("deferred_fee", { mode: "number" }),
     historyCost: bigint("history_cost", { mode: "number" }),
     cost: bigint("actual_cost", { mode: "number" }),
     netCost: bigint("net_cost", { mode: "number" }),
