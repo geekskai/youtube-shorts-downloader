@@ -1,3 +1,4 @@
+import { dailySummary } from "../lib/media/monitor"
 import { readFileSync } from "node:fs"
 import { getDb } from "../lib/db/client"
 import { applyConfirmedCost } from "../lib/media/provider"
@@ -11,6 +12,11 @@ async function review() {
   try {
     const [command, value, ...extra] = process.argv.slice(2)
     if (extra.length) throw new Error("Unexpected arguments")
+    // A manual report never sends an alert or changes the ledger.
+    if (command === "--summary") {
+      console.table([await dailySummary(value)])
+      return
+    }
     if (command === "--apply" || command === "--resolve") {
       if (value !== undefined) throw new Error("Supply evidence on stdin")
       const data: unknown = JSON.parse(readFileSync(0, "utf8"))
