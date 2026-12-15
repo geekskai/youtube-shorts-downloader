@@ -20,7 +20,9 @@ import {
 } from "../lib/media/lumox"
 import { reserve, quota, confirmReady, type Account } from "../lib/media/tasks"
 import { LINK_TTL_MS, pollingDelay } from "../lib/media/task"
-import { lumoxError } from "../lib/media/errors"
+import { existsSync, readFileSync } from "node:fs"
+import { locales } from "../app/i18n/routing"
+import { lumoxError, publicFailures } from "../lib/media/errors"
 
 const id = "abcdefghijk"
 const url = "https://www.youtube.com/watch?v=" + id
@@ -274,5 +276,76 @@ test("Lumox receives audio ID zero, reports the actual cost and never retries a 
   } finally {
     if (before === undefined) delete process.env.LUMOX_API_KEY
     else process.env.LUMOX_API_KEY = before
+  }
+})
+
+test("R71: an unknown or encoded length never reports a percentage, even after validation", async (t) => {
+  for (const headers of [{}, { "content-encoding": "gzip", "content-length": "12" }]) {
+    const mock = t.mock.method(
+      globalThis,
+      "fetch",
+      async () =>
+        new Response(new Uint8Array([1, 2, 3]), {
+          headers: { "content-type": choice.format.mime, ...headers } as HeadersInit,
+        })
+    )
+    const progress: Transfer[] = []
+    await downloadFileWithProgress(
+      "https://example.invalid/test",
+      choice.format,
+      new AbortController().signal,
+      (value) => progress.push(value)
+    )
+    assert.ok(progress.every((p) => p.percent === undefined && p.total === undefined))
+    assert.equal(progress.at(-1)?.loaded, 3)
+    mock.mock.restore()
+  }
+})
+
+test("R79: every enabled locale covers downloader labels, placeholders and public failures", () => {
+  // Check the shipped files so adding a route without translations breaks CI.
+  function catalog(locale: string) {
+    const { MediaDownloader: messages } = JSON.parse(
+      readFileSync("messages/" + locale + ".json", "utf8")
+    )
+    for (const error of publicFailures) assert.ok(messages.errors[error]?.trim(), error)
+    const { errors, ...labels } = messages
+    return Object.fromEntries(
+      Object.entries({
+        ...labels,
+        ...Object.fromEntries(Object.entries(errors).map(([key, text]) => ["errors." + key, text])),
+      }).map(([key, value]) => {
+        assert.ok(typeof value === "string" && value.trim(), key)
+        return [key, value.match(/\{[a-zA-Z]+(?=[,}])/g)?.sort() ?? []]
+      })
+    )
+  }
+  const expected = catalog("en")
+  for (const locale of locales) assert.deepEqual(catalog(locale), expected)
+})
+
+test("R82: the V3 plan indexes delivery, pending checks and all six-entry requirements", () => {
+  const planName = "ITERATION_PLAN_V3.0.md"
+  const plan = readFileSync(planName, "utf8")
+  for (const readme of ["README.md", "README-CN.md"]) {
+    assert.ok(readFileSync(readme, "utf8").includes("](./" + planName + ")"))
+  }
+  for (const status of ["已开发", "TODO 开发", "TODO 验收"]) assert.ok(plan.includes(status))
+  for (const [prefix, count] of [
+    ["A", 8],
+    ["M", 11],
+    ["T", 12],
+    ["P", 16],
+  ] as const) {
+    for (let index = 1; index <= count; index++) {
+      const id = prefix + String(index).padStart(2, "0")
+      assert.ok(plan.includes(id), id)
+    }
+  }
+  // A fresh checkout must not need a local copy of the superseded plan.
+  assert.ok(!plan.includes("](./ITERATION_PLAN_V2.1.md"))
+  for (const [, link] of plan.matchAll(/\]\((\.[/][^)]+|#[^)]+)\)/g)) {
+    if (link.startsWith("#")) assert.ok(plan.includes('<a id="' + link.slice(1) + '">'), link)
+    else assert.ok(existsSync(link), link)
   }
 })

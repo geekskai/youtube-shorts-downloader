@@ -12,7 +12,8 @@ import {
   settlePending,
 } from "../lib/media/provider"
 import { GET as scan } from "../app/api/cron/download-reconcile/route"
-import { normalizeMedia } from "../lib/media/lumox"
+import { dailySummary, observeProvider, reportPreviousDay } from "../lib/media/monitor"
+import { normalizeMedia, parseMedia } from "../lib/media/lumox"
 
 import { sql } from "drizzle-orm"
 import { Client } from "@neondatabase/serverless"
@@ -87,6 +88,7 @@ describe(
         LUMOX_MAX_CREATE_COST: "10",
         DOWNLOAD_CREATION_ENABLED: "true",
         CRON_SECRET: "test-only",
+        MEDIA_ALERT_WEBHOOK_URL: "",
       }
       for (const [key, value] of Object.entries(env)) {
         const old = process.env[key]
@@ -98,6 +100,9 @@ describe(
       }
       const state = {
         posts: 0,
+        alerts: [] as string[],
+        alertFailure: false,
+        balance: undefined as string | undefined,
         history: 0,
         probes: 0,
         beforeProbe: undefined as undefined | (() => Promise<void>),
@@ -198,6 +203,15 @@ describe(
       const file = "https://example.invalid/asset"
       t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
         const ok = (data: unknown) => Response.json({ code: 200, data })
+        if (url === "https://example.invalid/alerts") {
+          state.alerts.push(String(options.body))
+          if (state.alertFailure) throw new Error("simulated outage")
+          return new Response(null, { status: 204 })
+        }
+        if (url.includes("/video/info?"))
+          return state.errorCode
+            ? Response.json({ code: state.errorCode })
+            : ok({ video_id: videoId, is_live: false, kind: "video", videos: [], audios: [] })
         if (url.endsWith("/probe")) {
           state.probes++
           await state.beforeProbe?.()
@@ -247,7 +261,13 @@ describe(
               file,
             },
           },
-          { status: state.errorCode ? 502 : 200, headers: { "x-lumox-cost": state.header } }
+          {
+            status: state.errorCode ? 502 : 200,
+            headers: {
+              "x-lumox-cost": state.header,
+              ...(state.balance !== undefined ? { "x-lumox-balance": state.balance } : {}),
+            },
+          }
         )
       })
       let now = Date.parse("2026-12-15T12:00:00Z")
@@ -769,6 +789,223 @@ describe(
         }
       )
     }
+
+    test("R72: unknown video or audio sizes go straight to Lumox, known oversize never posts", async (t) => {
+      const { owner, state, input } = await fixture(t)
+      const sample = {
+        ...media,
+        parseId: randomUUID(),
+        videos: [
+          { ...media.videos[0], size: null },
+          { ...media.videos[1], size: 500 * 1024 * 1024 + 1 },
+        ],
+      }
+      await saveParse(owner, { media: sample, url: "https://www.youtube.com/watch?v=" + videoId })
+      const create = (formatId: string, type: "audio" | "video") =>
+        startDownload(owner, {
+          ...input,
+          requestId: randomUUID(),
+          parseId: sample.parseId,
+          formatId,
+          type,
+        })
+      await assert.rejects(create("19", "video"), /invalid_format/)
+      assert.equal(state.posts, 0)
+      assert.equal((await create("18", "video")).task.status, "preparing")
+      assert.equal((await create("0", "audio")).task.status, "preparing")
+      assert.equal(state.posts, 2)
+      assert.equal(state.probes + state.history, 0)
+      assert.equal(await charges(), 2)
+    })
+
+    for (const reason of [40020, 40070, 40071, 40110, 50004]) {
+      test("R73: shared pause " + reason + " blocks new work only, then expires", async (t) => {
+        const { owner, state, input, start, check, file, advance } = await fixture(t)
+        await start()
+        state.noReceipt = true
+        state.errorCode = reason
+        state.header = "0"
+        state.body = 0
+        const another = () =>
+          startDownload(owner, { ...input, formatId: "19", requestId: randomUUID() })
+        await assert.rejects(another(), /paused/)
+        assert.equal(await charges(), 1)
+        assert.equal((await start(randomUUID())).reused, true)
+        assert.equal((await check()).quota.used, 1)
+        assert.equal((await file()).url, "https://example.invalid/asset")
+        advance(299)
+        await assert.rejects(another(), /paused/)
+        assert.equal(state.posts, 2)
+        assert.equal((await readQuota(owner)).quota.remaining, 2)
+        advance(1)
+        state.errorCode = 0
+        state.header = "1"
+        state.body = 1
+        state.noReceipt = false
+        assert.equal((await another()).task.status, "preparing")
+        assert.equal(state.posts, 3)
+      })
+    }
+
+    test("R74: zero balance on a paid success survives a failed notification and suspends other owners", async (t) => {
+      const { state, start, check } = await fixture(t)
+      process.env.MEDIA_ALERT_WEBHOOK_URL = "https://example.invalid/alerts"
+      state.alertFailure = true
+      state.balance = "0"
+      await start()
+      assert.equal((await check()).quota.used, 1)
+      const other = randomUUID()
+      const parsed = { ...media, parseId: randomUUID() }
+      await saveParse(other, { media: parsed, url: "https://www.youtube.com/watch?v=" + videoId })
+      await assert.rejects(
+        startDownload(other, {
+          requestId: randomUUID(),
+          parseId: parsed.parseId,
+          type: "video",
+          formatId: "18",
+        }),
+        /paused/
+      )
+      assert.equal((await readQuota(other)).quota.remaining, 3)
+      assert.equal(await charges(), 1)
+      assert.equal(state.posts, 1)
+      assert.equal(state.alerts.length, 1)
+      assert.deepEqual(JSON.parse(state.alerts[0]), {
+        event: "creation_paused",
+        reason: 40020,
+        delay: 300000,
+      })
+    })
+
+    test("R75: concurrent account errors coalesce, respect longer Retry-After and ignore file errors", async (t) => {
+      const { state, start, advance } = await fixture(t)
+      process.env.MEDIA_ALERT_WEBHOOK_URL = "https://example.invalid/alerts"
+      await observeProvider(40401, null, 0)
+      await observeProvider(42900, null, 10000)
+      assert.equal(state.alerts.length, 0)
+      await Promise.all([observeProvider(40070, null, 600000), observeProvider(40070, null, 0)])
+      advance(301)
+      await assert.rejects(start(), /paused/)
+      assert.equal(state.alerts.length, 1)
+      assert.equal(state.posts, 0)
+      assert.equal(await charges(), 0)
+      advance(300)
+      await start()
+      assert.equal(state.posts, 1)
+    })
+
+    test("R76: an ambiguous maintenance response preserves the cost hold and never replays", async (t) => {
+      const { state, start, owner } = await fixture(t)
+      state.errorCode = 40070
+      state.noReceipt = true
+      const result = await start()
+      assert.equal(result.task.status, "reconciling")
+      assert.equal((await start(randomUUID())).reused, true)
+      assert.equal((await readQuota(owner)).quota.pending, 1)
+      assert.equal(await charges(), 10)
+      assert.equal(state.posts, 1)
+    })
+
+    test("R77: UTC summary keeps time and spend after cleanup without counting retries or empty days", async (t) => {
+      const { state, start, check, advance } = await fixture(t)
+      await parseMedia(videoId)
+      state.errorCode = 40401
+      await assert.rejects(parseMedia(videoId), /unavailable/)
+      state.errorCode = 0
+      await start()
+      advance(5)
+      await check()
+      await check()
+      await start(randomUUID())
+      advance(43201)
+      await cleanExpiredMedia()
+      const row = await dailySummary()
+      assert.deepEqual(row, {
+        day: "2026-12-15",
+        parses: 2,
+        parsed: 1,
+        intents: 1,
+        accepted: 1,
+        ready: 1,
+        audio: 0,
+        hd: 0,
+        p50_ms: 5000,
+        p90_ms: 5000,
+        parse_rate: 0.5,
+        ready_rate: 1,
+        suspected_repeats: 0,
+        repeat_rate: 0,
+        quota_anomalies: 0,
+        quota_anomaly_rate: 0,
+        review: 0,
+        overdue: 0,
+        over_hold: 0,
+        spent: "1",
+        held: "0",
+        mismatch: false,
+      })
+      assert.deepEqual(await dailySummary("2026-12-15"), row)
+      assert.equal((await dailySummary("2026-12-14")).p50_ms, null)
+      assert.equal(state.posts, 1)
+    })
+
+    test("R81: flag short-interval charges across midnight and quota drift only while usage exists", async (t) => {
+      const { start, check, advance, owner, state } = await fixture(t)
+      process.env.MEDIA_ALERT_WEBHOOK_URL = "https://example.invalid/alerts"
+      await start()
+      advance(5)
+      await check()
+      // Inject a second receipt for the same selection and corrupt the quota
+      // snapshot. No extra POST is needed to verify the report or its alert.
+      await getDb()
+        .update(operations)
+        .set({ requestedAt: Date.parse("2026-12-15T00:00:02Z") })
+      await getDb().insert(budgets).values({ day: "2026-12-14", spent: 1 })
+      const [row] = await getDb().select().from(operations)
+      await getDb()
+        .insert(operations)
+        .values({
+          ...row,
+          owner,
+          taskId: randomUUID(),
+          recordId: "900",
+          day: "2026-12-14",
+          requestedAt: Date.parse("2026-12-14T23:59:58Z"),
+        })
+      await getDb().update(usage).set({ used: 2 })
+      advance(43200)
+      const stats = await dailySummary()
+      assert.equal(stats.suspected_repeats, 1)
+      assert.equal(stats.repeat_rate, 1)
+      assert.equal(stats.quota_anomalies, 1)
+      assert.equal(stats.quota_anomaly_rate, 1)
+      assert.equal(stats.parse_rate, null)
+      await reportPreviousDay()
+      assert.equal(JSON.parse(state.alerts[0]).quotaAnomalies, 1)
+      advance(86400)
+      await cleanExpiredMedia()
+      assert.equal((await dailySummary("2026-12-15")).quota_anomalies, null)
+      assert.equal(state.posts, 1)
+    })
+
+    test("R78: alert on overdue holds and ledger mismatches without leaking a media identifier", async (t) => {
+      const { state, start, advance } = await fixture(t)
+      process.env.MEDIA_ALERT_WEBHOOK_URL = "https://example.invalid/alerts"
+      state.lostPost = true
+      await start()
+      advance(43201)
+      await getDb().update(budgets).set({ spent: 2 })
+      const stats = await dailySummary()
+      assert.equal(stats.overdue, 1)
+      assert.equal(stats.mismatch, true)
+      assert.equal(state.alerts.length, 0)
+      await reportPreviousDay()
+      assert.equal(state.alerts.length, 1)
+      assert.equal(JSON.parse(state.alerts[0]).event, "daily_review")
+      assert.equal(state.alerts[0].includes(videoId), false)
+      assert.equal(state.posts, 1)
+      assert.equal(await charges(), 12)
+    })
 
     for (const code of [40072, 50001, 50002, 50003]) {
       test(

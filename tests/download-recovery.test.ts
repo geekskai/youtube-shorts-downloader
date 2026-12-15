@@ -84,14 +84,14 @@ function browser(t: TestContext) {
   }
   // A new React tree reuses only the tab's sessionStorage, as on a reload.
   let generation = 0
-  async function mountDownloader() {
+  async function mountDownloader(entry: Parameters<typeof MediaDownloader>[0]["entry"] = "home") {
     window.HTMLElement.prototype.scrollIntoView = () => {}
     // next-intl requires children in the provider props even in a test without JSX.
     const provider = {
       locale: "en",
       timeZone: "UTC" as const,
       messages: { MediaDownloader: messages.MediaDownloader },
-      children: createElement(MediaDownloader, { entry: "home" }),
+      children: createElement(MediaDownloader, { entry }),
     }
     await act(async () => root.render(createElement(NextIntlClientProvider, provider)))
   }
@@ -758,3 +758,104 @@ test("R53: the rendered retry button continues parsing after the first quota dea
   assert.deepEqual(paths, ["/api/media/quota", "/api/media/quota", "/api/media/parse"])
   assert.ok(page.document.querySelector('[role="group"]'))
 })
+
+async function pasteSample(page: ReturnType<typeof browser>) {
+  const paste = new page.window.Event("paste", { bubbles: true, cancelable: true })
+  Object.defineProperty(paste, "clipboardData", { value: { getData: () => page.media.videoId } })
+  await act(async () => {
+    page.document.querySelector("input")!.dispatchEvent(paste)
+  })
+}
+
+test("R69: a parse rate limit counts down, unlocks and never retries by itself", async (t) => {
+  const page = browser(t)
+  let parses = 0
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path.endsWith("/quota")) return snapshot(page.quota)
+    assert.equal(path, "/api/media/parse")
+    parses++
+    return Response.json({ error: "busy", retryAfterMs: 9000 }, { status: 429 })
+  })
+  await page.mountDownloader()
+  await pasteSample(page)
+  const button = page.document.querySelector<HTMLButtonElement>('button[type="submit"]')!
+  assert.ok(button.disabled)
+  assert.match(button.textContent!, /9s/)
+  await page.tick(3000)
+  assert.match(button.textContent!, /6s/)
+  await pasteSample(page)
+  assert.equal(parses, 1)
+  await page.tick(6000)
+  assert.equal(button.disabled, false)
+  assert.equal(button.textContent, messages.MediaDownloader.options)
+  assert.equal(parses, 1)
+})
+
+test("R70: clearing the URL keeps a full touch target and returns focus to the input", async (t) => {
+  const page = browser(t)
+  t.mock.method(globalThis, "fetch", async (path: string) =>
+    path.endsWith("/quota") ? snapshot(page.quota) : Response.json(page.media)
+  )
+  await page.mountDownloader()
+  await pasteSample(page)
+  const clear = page.document.querySelector<HTMLButtonElement>('button[aria-label="Clear link"]')!
+  assert.ok(clear.classList.contains("min-w-12") && clear.classList.contains("min-h-12"))
+  await act(async () => clear.click())
+  assert.equal(page.document.activeElement, page.document.querySelector("input"))
+})
+
+for (const entry of ["home", "video", "mp4", "webm", "audio", "mp3"] as const) {
+  test(
+    "R80: " + entry + " uses the shared picker and can switch type without creating a task",
+    async (t) => {
+      const page = browser(t)
+      const audio = {
+        ...page.format,
+        type: "audio",
+        id: "0",
+        extension: "m4a",
+        mime: "audio/mp4",
+        quality: "128 kbps",
+        size: null,
+      }
+      let parses = 0
+      t.mock.method(globalThis, "fetch", async (path: string) => {
+        if (path.endsWith("/quota")) return snapshot(page.quota)
+        assert.equal(path, "/api/media/parse")
+        parses++
+        return Response.json({
+          ...page.media,
+          videos: [
+            page.format,
+            { ...page.format, id: "248", mime: "video/webm", extension: "webm" },
+          ],
+          audios: [audio, { ...audio, id: "1", mime: "audio/mpeg", extension: "mp3" }],
+        })
+      })
+      await page.mountDownloader(entry)
+      await pasteSample(page)
+      const selected = () =>
+        page.document.querySelector("input:checked")?.closest("label")?.textContent ?? ""
+      const isAudio = entry === "audio" || entry === "mp3"
+      const expected = {
+        home: "mp4",
+        video: "mp4",
+        mp4: "mp4",
+        webm: "webm",
+        audio: "m4a",
+        mp3: "mp3",
+      }
+      assert.ok(selected().includes(expected[entry]), selected())
+      const other = Array.from<HTMLButtonElement>(page.document.querySelectorAll("button")).find(
+        (b) => b.textContent === (isAudio ? "Video" : "Audio")
+      )!
+      await act(async () => other.click())
+      assert.ok(
+        selected().includes(isAudio ? "720p" : messages.MediaDownloader.unknownSize),
+        selected()
+      )
+      assert.match(page.document.body.textContent!, /3 free downloads left today/)
+      assert.equal(parses, 1)
+    }
+  )
+}

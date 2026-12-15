@@ -63,7 +63,7 @@ export function localPostgres() {
   beforeEach(async () => {
     if (!created) throw new Error("Missing private test database")
     await getDb().execute(
-      sql`truncate provider_cost_adjustments,provider_operations,provider_daily_budgets,download_tasks,download_requests,daily_download_usage,media_parses,rate_limit_events`
+      sql`truncate media_creation_pauses,media_parse_stats,provider_cost_adjustments,provider_operations,provider_daily_budgets,download_tasks,download_requests,daily_download_usage,media_parses,rate_limit_events`
     )
   })
   after(async () => {
